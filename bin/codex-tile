@@ -1,0 +1,811 @@
+#!/usr/bin/env swift
+import Cocoa
+import CoreGraphics
+import ApplicationServices
+
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+typealias SLSMainConnectionIDFn = @convention(c) () -> Int32
+typealias SLSCopyManagedDisplaySpacesFn = @convention(c) (Int32) -> CFArray
+typealias SLSCopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> CFArray
+typealias SLSMoveWindowsToManagedSpaceFn = @convention(c) (Int32, CFArray, Int) -> Int32
+
+func fail(_ msg: String) -> Never {
+    fputs("codex-tile: \(msg)\n", stderr)
+    exit(1)
+}
+
+guard let slsHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW) else {
+    fail("could not load SkyLight.framework")
+}
+let slsMainConn = unsafeBitCast(dlsym(slsHandle, "SLSMainConnectionID"), to: SLSMainConnectionIDFn.self)
+let slsCopyDisplaySpaces = unsafeBitCast(dlsym(slsHandle, "SLSCopyManagedDisplaySpaces"), to: SLSCopyManagedDisplaySpacesFn.self)
+let slsCopySpacesForWindows = unsafeBitCast(dlsym(slsHandle, "SLSCopySpacesForWindows"), to: SLSCopySpacesForWindowsFn.self)
+let slsMoveWindowsToSpace = unsafeBitCast(dlsym(slsHandle, "SLSMoveWindowsToManagedSpace"), to: SLSMoveWindowsToManagedSpaceFn.self)
+
+let cid = slsMainConn()
+
+guard let scr = NSScreen.screens.first else {
+    fail("no screen detected")
+}
+
+let gap: CGFloat = 8.0
+let sf = scr.frame
+let vf = scr.visibleFrame
+let topY = sf.height - (vf.origin.y + vf.height) + gap
+let winH = vf.height - gap * 2.0
+let winW = floor((vf.width - gap * 3.0) / 2.0)
+let leftX = vf.origin.x + gap
+let rightX = leftX + winW + gap
+
+let leftRect = CGRect(x: leftX, y: topY, width: winW, height: winH)
+let rightRect = CGRect(x: rightX, y: topY, width: winW, height: winH)
+
+let terminalOwners: Set<String> = ["kitty", "Terminal", "iTerm2", "Ghostty", "WezTerm", "Alacritty"]
+
+enum Side: String {
+    case left
+    case right
+    var rect: CGRect { self == .left ? leftRect : rightRect }
+}
+
+struct SpaceInfo {
+    let desktopNumber: Int // 1-based user desktop index
+    let spaceId: Int
+}
+
+struct DisplaySpaces {
+    let currentSpaceId: Int
+    let spaces: [SpaceInfo]
+}
+
+func listUserSpaces() -> DisplaySpaces {
+    guard let displays = slsCopyDisplaySpaces(cid) as? [[String: Any]], let primary = displays.first else {
+        fail("could not query managed display spaces")
+    }
+    let curDict = primary["Current Space"] as? [String: Any]
+    let curId = (curDict?["id64"] as? NSNumber)?.intValue ?? 0
+    var result: [SpaceInfo] = []
+    if let rawSpaces = primary["Spaces"] as? [[String: Any]] {
+        var idx = 0
+        for sp in rawSpaces {
+            let stype = (sp["type"] as? NSNumber)?.intValue ?? -1
+            if stype == 0 {
+                idx += 1
+                let sid = (sp["id64"] as? NSNumber)?.intValue ?? 0
+                result.append(SpaceInfo(desktopNumber: idx, spaceId: sid))
+            }
+        }
+    }
+    return DisplaySpaces(currentSpaceId: curId, spaces: result)
+}
+
+func windowSpaces(_ wid: CGWindowID) -> [Int] {
+    let arr = slsCopySpacesForWindows(cid, 0x7, [NSNumber(value: wid)] as CFArray) as? [NSNumber] ?? []
+    return arr.map { $0.intValue }
+}
+
+func getAXPos(_ win: AXUIElement) -> CGPoint {
+    var ref: CFTypeRef?
+    var pt = CGPoint.zero
+    if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &ref) == .success, let v = ref {
+        AXValueGetValue(v as! AXValue, .cgPoint, &pt)
+    }
+    return pt
+}
+
+func getAXSize(_ win: AXUIElement) -> CGSize {
+    var ref: CFTypeRef?
+    var sz = CGSize.zero
+    if AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &ref) == .success, let v = ref {
+        AXValueGetValue(v as! AXValue, .cgSize, &sz)
+    }
+    return sz
+}
+
+func getAXTitle(_ win: AXUIElement) -> String {
+    var ref: CFTypeRef?
+    if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &ref) == .success, let s = ref as? String {
+        return s
+    }
+    return ""
+}
+
+func snapAXWindow(_ win: AXUIElement, rect: CGRect) -> Bool {
+    var pt = rect.origin
+    var sz = rect.size
+    guard let posVal = AXValueCreate(.cgPoint, &pt),
+          let sizeVal = AXValueCreate(.cgSize, &sz) else {
+        return false
+    }
+    let e1 = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+    let e2 = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
+    let e3 = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+    return e1 == .success && e2 == .success && e3 == .success
+}
+
+func firstAXWindow(forPid pid: pid_t) -> (AXUIElement, CGWindowID)? {
+    let app = AXUIElementCreateApplication(pid)
+    var val: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &val)
+    guard err == .success, let wins = val as? [AXUIElement], let win = wins.first else {
+        return nil
+    }
+    var wid: CGWindowID = 0
+    if _AXUIElementGetWindow(win, &wid) != .success || wid == 0 {
+        return nil
+    }
+    return (win, wid)
+}
+
+func resolveTarget(_ spec: String) -> (pid_t, AXUIElement, CGWindowID)? {
+    if spec.hasPrefix("wid:") {
+        guard let targetWid = CGWindowID(spec.dropFirst(4)) else {
+            return nil
+        }
+        let apps = NSWorkspace.shared.runningApplications.filter { app in
+            let name = app.localizedName ?? ""
+            return terminalOwners.contains(name) || name.lowercased() == "kitty"
+        }
+        for app in apps {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &val) == .success,
+               let wins = val as? [AXUIElement] {
+                for w in wins {
+                    var wid: CGWindowID = 0
+                    if _AXUIElementGetWindow(w, &wid) == .success && wid == targetWid {
+                        return (app.processIdentifier, w, wid)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+    guard let pid = pid_t(spec), let (win, wid) = firstAXWindow(forPid: pid) else {
+        return nil
+    }
+    return (pid, win, wid)
+}
+
+func findWindowByTitle(_ needle: String, timeoutSec: Double = 0.35) -> (pid_t, AXUIElement, CGWindowID)? {
+    let deadline = Date().addingTimeInterval(timeoutSec)
+    while true {
+        let apps = NSWorkspace.shared.runningApplications.filter { app in
+            let name = app.localizedName ?? ""
+            return terminalOwners.contains(name) || name.lowercased() == "kitty"
+        }
+        for app in apps {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &val) == .success,
+               let wins = val as? [AXUIElement] {
+                for w in wins {
+                    if getAXTitle(w).contains(needle) {
+                        var wid: CGWindowID = 0
+                        if _AXUIElementGetWindow(w, &wid) == .success && wid != 0 {
+                            return (app.processIdentifier, w, wid)
+                        }
+                    }
+                }
+            }
+        }
+        if Date() >= deadline {
+            return nil
+        }
+        usleep(50_000)
+    }
+}
+
+func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = []) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+       let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        usleep(25_000)
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+func postCtrlArrow(_ arrowKeyCode: CGKeyCode) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    if let cDown = CGEvent(keyboardEventSource: src, virtualKey: 59, keyDown: true) {
+        cDown.flags = .maskControl
+        cDown.post(tap: .cghidEventTap)
+    }
+    usleep(25_000)
+    let flags: CGEventFlags = [.maskControl, .maskSecondaryFn]
+    if let kDown = CGEvent(keyboardEventSource: src, virtualKey: arrowKeyCode, keyDown: true),
+       let kUp = CGEvent(keyboardEventSource: src, virtualKey: arrowKeyCode, keyDown: false) {
+        kDown.flags = flags
+        kUp.flags = flags
+        kDown.post(tap: .cghidEventTap)
+        usleep(35_000)
+        kUp.post(tap: .cghidEventTap)
+    }
+    usleep(25_000)
+    if let cUp = CGEvent(keyboardEventSource: src, virtualKey: 59, keyDown: false) {
+        cUp.flags = []
+        cUp.post(tap: .cghidEventTap)
+    }
+}
+
+func switchToSpace(_ targetSpaceId: Int) {
+    for _ in 0..<12 {
+        let ds = listUserSpaces()
+        if ds.currentSpaceId == targetSpaceId {
+            return
+        }
+        guard let curIdx = ds.spaces.firstIndex(where: { $0.spaceId == ds.currentSpaceId }),
+              let dstIdx = ds.spaces.firstIndex(where: { $0.spaceId == targetSpaceId }) else {
+            return
+        }
+        let beforeCur = ds.currentSpaceId
+        let code: CGKeyCode = dstIdx > curIdx ? 124 : 123
+        postCtrlArrow(code)
+        usleep(600_000)
+        if listUserSpaces().currentSpaceId == beforeCur {
+            return
+        }
+    }
+}
+
+struct AXNodeInfo {
+    let el: AXUIElement
+    let role: String
+    let ident: String
+    let title: String
+    let desc: String
+    let pos: CGPoint
+    let size: CGSize
+}
+
+func collectAXNodes(_ el: AXUIElement, out: inout [AXNodeInfo], depth: Int = 0) {
+    if depth > 10 { return }
+    var roleRef: CFTypeRef?
+    var idRef: CFTypeRef?
+    var titleRef: CFTypeRef?
+    var descRef: CFTypeRef?
+    AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+    AXUIElementCopyAttributeValue(el, "AXIdentifier" as CFString, &idRef)
+    AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleRef)
+    AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute as CFString, &descRef)
+    let pos = getAXPos(el)
+    let sz = getAXSize(el)
+    out.append(AXNodeInfo(
+        el: el,
+        role: roleRef as? String ?? "",
+        ident: idRef as? String ?? "",
+        title: titleRef as? String ?? "",
+        desc: descRef as? String ?? "",
+        pos: pos,
+        size: sz
+    ))
+    var kidsRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+       let kids = kidsRef as? [AXUIElement] {
+        for k in kids {
+            collectAXNodes(k, out: &out, depth: depth + 1)
+        }
+    }
+}
+
+func findAddDesktopButton(_ el: AXUIElement, depth: Int = 0) -> AXUIElement? {
+    if depth > 7 { return nil }
+    var idRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, "AXIdentifier" as CFString, &idRef) == .success,
+       let ident = idRef as? String, ident == "mc.spaces.add" {
+        return el
+    }
+    var roleRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success,
+       let role = roleRef as? String, role == "AXButton" {
+        let pt = getAXPos(el)
+        if pt.x > sf.width - 140.0 && pt.y > 0.0 && pt.y < 160.0 {
+            return el
+        }
+    }
+    var kidsRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+       let kids = kidsRef as? [AXUIElement] {
+        for k in kids {
+            if let found = findAddDesktopButton(k, depth: depth + 1) {
+                return found
+            }
+        }
+    }
+    return nil
+}
+
+func createNewDesktopSpace() -> Int? {
+    let beforeIds = Set(listUserSpaces().spaces.map { $0.spaceId })
+    postCtrlArrow(126)
+    usleep(700_000)
+
+    var pressed = false
+    if let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
+        let dockAx = AXUIElementCreateApplication(dock.processIdentifier)
+        for _ in 0..<10 {
+            if let btn = findAddDesktopButton(dockAx) {
+                if AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                    pressed = true
+                    break
+                }
+            }
+            usleep(80_000)
+        }
+    }
+    usleep(550_000)
+
+    if listUserSpaces().spaces.count == beforeIds.count {
+        let saved = CGEvent(source: nil)?.location ?? CGPoint(x: sf.width / 2, y: sf.height / 2)
+        let clickPt = CGPoint(x: sf.width - 28.0, y: 72.0)
+        let src = CGEventSource(stateID: .hidSystemState)
+        CGWarpMouseCursorPosition(clickPt)
+        usleep(120_000)
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: clickPt, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: clickPt, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+            usleep(40_000)
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(550_000)
+        CGWarpMouseCursorPosition(saved)
+    }
+    _ = pressed
+
+    postKey(53)
+    usleep(500_000)
+
+    let after = listUserSpaces().spaces
+    return after.first(where: { !beforeIds.contains($0.spaceId) })?.spaceId
+}
+
+func moveViaMissionControl(pid: pid_t, axWin: AXUIElement, wid: CGWindowID, targetSpaceId: Int, targetRect: CGRect, savedMouse: CGPoint) -> Bool {
+    let ds0 = listUserSpaces()
+    guard let dstDesktopNum = ds0.spaces.first(where: { $0.spaceId == targetSpaceId })?.desktopNumber else {
+        return false
+    }
+    if let winSp = windowSpaces(wid).first {
+        switchToSpace(winSp)
+    }
+    NSRunningApplication(processIdentifier: pid)?.activate()
+    AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+    AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    usleep(160_000)
+
+    let winTitle = getAXTitle(axWin)
+    let pt = getAXPos(axWin)
+    let sz = getAXSize(axWin)
+    let approxCenter = CGPoint(x: pt.x + sz.width / 2.0, y: pt.y + sz.height / 2.0)
+
+    let src = CGEventSource(stateID: .hidSystemState)
+    postCtrlArrow(126)
+    usleep(720_000)
+
+    // Hover near top edge so Mission Control expands the Spaces thumbnail strip
+    let hoverPt = CGPoint(x: sf.width / 2.0, y: 28.0)
+    CGWarpMouseCursorPosition(hoverPt)
+    if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: hoverPt, mouseButton: .left) {
+        mv.post(tap: .cghidEventTap)
+    }
+    usleep(240_000)
+
+    var nodes: [AXNodeInfo] = []
+    if let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
+        collectAXNodes(AXUIElementCreateApplication(dock.processIdentifier), out: &nodes)
+    }
+
+    let spaceBtns = nodes.filter { n in
+        n.role == "AXButton"
+        && n.ident != "mc.spaces.add"
+        && n.pos.y >= 0.0 && n.pos.y < 180.0
+        && n.size.width >= 35.0 && n.size.width < 450.0
+        && n.pos.x < sf.width - 70.0
+    }.sorted { $0.pos.x < $1.pos.x }
+
+    var dstCenter: CGPoint? = nil
+    if dstDesktopNum - 1 < spaceBtns.count {
+        let b = spaceBtns[dstDesktopNum - 1]
+        dstCenter = CGPoint(x: b.pos.x + b.size.width / 2.0, y: b.pos.y + b.size.height / 2.0)
+    }
+
+    let exposeNodes = nodes.filter { n in
+        n.pos.y >= 150.0 && n.size.width >= 80.0 && n.size.height >= 60.0
+    }
+    var srcCenter = approxCenter
+    if !winTitle.isEmpty, let match = exposeNodes.first(where: { $0.title.contains(winTitle) || $0.desc.contains(winTitle) }) {
+        srcCenter = CGPoint(x: match.pos.x + match.size.width / 2.0, y: match.pos.y + match.size.height / 2.0)
+    } else if let nearest = exposeNodes.min(by: { a, b in
+        let ca = CGPoint(x: a.pos.x + a.size.width / 2.0, y: a.pos.y + a.size.height / 2.0)
+        let cb = CGPoint(x: b.pos.x + b.size.width / 2.0, y: b.pos.y + b.size.height / 2.0)
+        let da = hypot(ca.x - approxCenter.x, ca.y - approxCenter.y)
+        let db = hypot(cb.x - approxCenter.x, cb.y - approxCenter.y)
+        return da < db
+    }) {
+        srcCenter = CGPoint(x: nearest.pos.x + nearest.size.width / 2.0, y: nearest.pos.y + nearest.size.height / 2.0)
+    }
+
+    if let dst = dstCenter {
+        CGWarpMouseCursorPosition(srcCenter)
+        usleep(40_000)
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: srcCenter, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(90_000)
+        for i in 1...12 {
+            let t = CGFloat(i) / 12.0
+            let p = CGPoint(x: srcCenter.x + (dst.x - srcCenter.x) * t, y: srcCenter.y + (dst.y - srcCenter.y) * t)
+            CGWarpMouseCursorPosition(p)
+            if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
+                drag.post(tap: .cghidEventTap)
+            }
+            usleep(22_000)
+        }
+        usleep(180_000)
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: dst, mouseButton: .left) {
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(180_000)
+    }
+
+    postKey(53)
+    usleep(550_000)
+    CGWarpMouseCursorPosition(savedMouse)
+    _ = snapAXWindow(axWin, rect: targetRect)
+    return windowSpaces(wid).contains(targetSpaceId)
+}
+
+func moveWindowToSpace(pid: pid_t, axWin: AXUIElement, wid: CGWindowID, targetSpaceId: Int, targetRect: CGRect) -> (Bool, String) {
+    if windowSpaces(wid).contains(targetSpaceId) {
+        _ = snapAXWindow(axWin, rect: targetRect)
+        return (true, "same-space")
+    }
+
+    // Tier 1: Direct SkyLight space move (instant if permitted)
+    _ = slsMoveWindowsToSpace(cid, [NSNumber(value: wid)] as CFArray, targetSpaceId)
+    usleep(100_000)
+    if windowSpaces(wid).contains(targetSpaceId) {
+        _ = snapAXWindow(axWin, rect: targetRect)
+        return (true, "tier1-sls")
+    }
+
+    // Tier 2: Titlebar drag + Ctrl+Left/Right (exact 0x00840000 modifier mask)
+    let savedMouse = CGEvent(source: nil)?.location ?? CGPoint(x: sf.width / 2, y: sf.height / 2)
+    if let winSp = windowSpaces(wid).first {
+        switchToSpace(winSp)
+    }
+
+    NSRunningApplication(processIdentifier: pid)?.activate()
+    AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+    AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    usleep(180_000)
+
+    let pt = getAXPos(axWin)
+    let sz = getAXSize(axWin)
+    let grabX = max(90.0, min(sf.width - 90.0, pt.x + min(140.0, max(95.0, sz.width * 0.35))))
+    let grabY = max(topY + 4.0, pt.y + 14.0)
+    let grab = CGPoint(x: grabX, y: grabY)
+
+    let src = CGEventSource(stateID: .hidSystemState)
+    CGWarpMouseCursorPosition(grab)
+    if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: grab, mouseButton: .left) {
+        mv.post(tap: .cghidEventTap)
+    }
+    usleep(40_000)
+    if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: grab, mouseButton: .left) {
+        down.post(tap: .cghidEventTap)
+    }
+    usleep(45_000)
+    var curDragPt = grab
+    for dx in [4.0, 8.0, 12.0] {
+        curDragPt = CGPoint(x: grabX + dx, y: grabY)
+        CGWarpMouseCursorPosition(curDragPt)
+        if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: curDragPt, mouseButton: .left) {
+            drag.post(tap: .cghidEventTap)
+        }
+        usleep(35_000)
+    }
+
+    for _ in 0..<12 {
+        if windowSpaces(wid).contains(targetSpaceId) {
+            break
+        }
+        let ds = listUserSpaces()
+        guard let curIdx = ds.spaces.firstIndex(where: { $0.spaceId == ds.currentSpaceId }),
+              let dstIdx = ds.spaces.firstIndex(where: { $0.spaceId == targetSpaceId }) else {
+            break
+        }
+        if curIdx == dstIdx {
+            break
+        }
+        let beforeCur = ds.currentSpaceId
+        let code: CGKeyCode = dstIdx > curIdx ? 124 : 123
+        postCtrlArrow(code)
+        usleep(620_000)
+        if windowSpaces(wid).contains(targetSpaceId) {
+            break
+        }
+        if listUserSpaces().currentSpaceId == beforeCur {
+            break
+        }
+    }
+
+    if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: curDragPt, mouseButton: .left) {
+        up.post(tap: .cghidEventTap)
+    }
+    usleep(80_000)
+    CGWarpMouseCursorPosition(savedMouse)
+
+    if windowSpaces(wid).contains(targetSpaceId) {
+        _ = snapAXWindow(axWin, rect: targetRect)
+        return (true, "tier2-drag")
+    }
+
+    // Tier 3: Mission Control Exposé thumbnail drag onto target Desktop button
+    let mcOk = moveViaMissionControl(
+        pid: pid,
+        axWin: axWin,
+        wid: wid,
+        targetSpaceId: targetSpaceId,
+        targetRect: targetRect,
+        savedMouse: savedMouse
+    )
+    return (mcOk, "tier3-mc-drag")
+}
+
+struct WindowSummary {
+    let wid: CGWindowID
+    let pid: pid_t
+    let owner: String
+    let rect: CGRect
+    let spaces: [Int]
+}
+
+func listNormalWindows(excludingWid: CGWindowID = 0) -> [WindowSummary] {
+    var out: [WindowSummary] = []
+    guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+        return out
+    }
+    for w in list {
+        let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        if layer != 0 { continue }
+        let wid = CGWindowID((w[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0)
+        if wid == 0 || wid == excludingWid { continue }
+        let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        let x = (b["X"] as? NSNumber)?.doubleValue ?? 0
+        let y = (b["Y"] as? NSNumber)?.doubleValue ?? 0
+        let width = (b["Width"] as? NSNumber)?.doubleValue ?? 0
+        let height = (b["Height"] as? NSNumber)?.doubleValue ?? 0
+        if width < 300 || height < 200 { continue }
+        let sps = windowSpaces(wid)
+        if sps.isEmpty { continue }
+        let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+        let pid = pid_t((w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0)
+        out.append(WindowSummary(wid: wid, pid: pid, owner: owner, rect: CGRect(x: x, y: y, width: width, height: height), spaces: sps))
+    }
+    return out
+}
+
+func cmdStatus() {
+    let ds = listUserSpaces()
+    let wins = listNormalWindows()
+    for sp in ds.spaces {
+        let mark = sp.spaceId == ds.currentSpaceId ? " *" : ""
+        let onSpace = wins.filter { $0.spaces.contains(sp.spaceId) }
+        let terms = onSpace.filter { terminalOwners.contains($0.owner) }
+        print("Desktop \(sp.desktopNumber) (spaceId=\(sp.spaceId)\(mark)): terminals=\(terms.count), totalWindows=\(onSpace.count)")
+        for w in onSpace {
+            let kind = terminalOwners.contains(w.owner) ? "TERM" : "APP "
+            print("  [\(kind)] wid=\(w.wid) pid=\(w.pid) owner=\(w.owner) pos=(\(Int(w.rect.origin.x)), \(Int(w.rect.origin.y))) size=\(Int(w.rect.width))x\(Int(w.rect.height))")
+        }
+    }
+}
+
+func ensureDesktopNumber(_ desktopNum: Int) -> Int {
+    var ds = listUserSpaces()
+    while ds.spaces.count < desktopNum {
+        if createNewDesktopSpace() == nil {
+            fail("could not create Desktop \(ds.spaces.count + 1)")
+        }
+        ds = listUserSpaces()
+    }
+    return ds.spaces[desktopNum - 1].spaceId
+}
+
+func cmdAuto(titleNeedle: String) {
+    guard AXIsProcessTrusted() else { exit(0) }
+    guard let (myPid, myWin, myWid) = findWindowByTitle(titleNeedle, timeoutSec: 0.35) else {
+        // Non-GUI / synthetic PTY test: exit cleanly without touching any window
+        exit(0)
+    }
+
+    let ds = listUserSpaces()
+    let curWinSpace = windowSpaces(myWid).first ?? ds.currentSpaceId
+    let others = listNormalWindows(excludingWid: myWid)
+
+    var termsBySpace: [Int: [WindowSummary]] = [:]
+    var hasMaxNonTerm: [Int: Bool] = [:]
+    for w in others {
+        for sid in w.spaces {
+            if terminalOwners.contains(w.owner) {
+                termsBySpace[sid, default: []].append(w)
+            } else if w.rect.width >= sf.width * 0.80 && w.rect.height >= vf.height * 0.75 {
+                hasMaxNonTerm[sid] = true
+            }
+        }
+    }
+
+    func freeSide(on spaceId: Int) -> Side {
+        let existing = termsBySpace[spaceId] ?? []
+        if existing.isEmpty { return .left }
+        let mid = sf.width / 2.0
+        let firstCenter = existing[0].rect.origin.x + existing[0].rect.width / 2.0
+        return firstCenter < mid ? .right : .left
+    }
+
+    var targetSpaceId: Int? = nil
+    var targetSide: Side = .left
+
+    let curTerms = termsBySpace[curWinSpace] ?? []
+    if curTerms.count == 0 && !(hasMaxNonTerm[curWinSpace] ?? false) {
+        targetSpaceId = curWinSpace
+        targetSide = .left
+    } else if curTerms.count == 1 {
+        targetSpaceId = curWinSpace
+        targetSide = freeSide(on: curWinSpace)
+    } else {
+        // First look for a Desktop with 1 terminal (pair up cleanly 2-per-desktop)
+        for sp in ds.spaces {
+            if (termsBySpace[sp.spaceId]?.count ?? 0) == 1 {
+                targetSpaceId = sp.spaceId
+                targetSide = freeSide(on: sp.spaceId)
+                break
+            }
+        }
+        // Second look for an empty Desktop (no terminals and no maximized browser)
+        if targetSpaceId == nil {
+            for sp in ds.spaces {
+                if (termsBySpace[sp.spaceId]?.count ?? 0) == 0 && !(hasMaxNonTerm[sp.spaceId] ?? false) {
+                    targetSpaceId = sp.spaceId
+                    targetSide = .left
+                    break
+                }
+            }
+        }
+        // Third create a brand new Desktop Space
+        if targetSpaceId == nil {
+            if let newId = createNewDesktopSpace() {
+                targetSpaceId = newId
+                targetSide = .left
+            } else {
+                targetSpaceId = curWinSpace
+                targetSide = .left
+            }
+        }
+    }
+
+    let finalSpace = targetSpaceId ?? curWinSpace
+    let (ok, method) = moveWindowToSpace(pid: myPid, axWin: myWin, wid: myWid, targetSpaceId: finalSpace, targetRect: targetSide.rect)
+    print("auto wid=\(myWid) pid=\(myPid) -> spaceId=\(finalSpace) side=\(targetSide.rawValue) ok=\(ok) via=\(method)")
+}
+
+func cmdOpen(cwd: String, shellCommand: String) {
+    let fm = FileManager.default
+    let scriptPath = fm.temporaryDirectory.appendingPathComponent("codex-open-\(UUID().uuidString).tool").path
+    let escapedCwd = cwd.replacingOccurrences(of: "'", with: "'\\''")
+    let body = """
+    #!/bin/zsh
+    ( (/bin/sleep 0.6; /bin/rm -f -- "$0") >/dev/null 2>&1 & )
+    cd '\(escapedCwd)' || exit 1
+    \(shellCommand)
+    exec /bin/zsh -il
+    """
+    guard fm.createFile(atPath: scriptPath, contents: Data(body.utf8),
+                        attributes: [.posixPermissions: 0o700]) else {
+        fail("could not write a private launch script")
+    }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    proc.arguments = ["-a", "/Applications/kitty.app", scriptPath]
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+    } catch {
+        try? fm.removeItem(atPath: scriptPath)
+        fail("could not launch kitty via open -a: \(error)")
+    }
+    if proc.terminationStatus != 0 {
+        try? fm.removeItem(atPath: scriptPath)
+        fail("open -a /Applications/kitty.app exited with status \(proc.terminationStatus)")
+    }
+    print("opened kitty os-window via \(scriptPath)")
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+if args.isEmpty || args[0] == "status" {
+    cmdStatus()
+    exit(0)
+}
+
+if args[0] == "open" {
+    guard args.count >= 3 else {
+        fail("open requires <cwd> <shell_command>")
+    }
+    let cwd = args[1]
+    let shellCmd = args[2...].joined(separator: " ")
+    cmdOpen(cwd: cwd, shellCommand: shellCmd)
+    exit(0)
+}
+
+guard AXIsProcessTrusted() else {
+    fail("macOS Accessibility permission is not enabled for this terminal")
+}
+
+if args[0] == "auto" {
+    var titleNeedle = ""
+    if let idx = args.firstIndex(of: "--title"), idx + 1 < args.count {
+        titleNeedle = args[idx + 1]
+    }
+    if titleNeedle.isEmpty {
+        fail("auto requires --title <probe_title>")
+    }
+    cmdAuto(titleNeedle: titleNeedle)
+    exit(0)
+}
+
+if (args[0] == "left" || args[0] == "right"), args.count >= 2 {
+    guard let (pid, win, wid) = resolveTarget(args[1]) else {
+        fail("could not find AX window for target \(args[1])")
+    }
+    let side: Side = args[0] == "left" ? .left : .right
+    var targetSpaceId = windowSpaces(wid).first ?? listUserSpaces().currentSpaceId
+    let origSpaceId = listUserSpaces().currentSpaceId
+    let returnSpace = args.contains("--return-space")
+    if let dIdx = args.firstIndex(of: "--desktop"), dIdx + 1 < args.count, let dNum = Int(args[dIdx + 1]), dNum >= 1 {
+        targetSpaceId = ensureDesktopNumber(dNum)
+    }
+    let (ok, method) = moveWindowToSpace(pid: pid, axWin: win, wid: wid, targetSpaceId: targetSpaceId, targetRect: side.rect)
+    if returnSpace && listUserSpaces().currentSpaceId != origSpaceId {
+        switchToSpace(origSpaceId)
+    }
+    if !ok {
+        fail("failed to move \(args[1]) (pid=\(pid) wid=\(wid)) to spaceId \(targetSpaceId) via \(method)")
+    }
+    print("tiled \(args[1]) (pid=\(pid) wid=\(wid)) -> \(side.rawValue) spaceId=\(targetSpaceId) via=\(method)")
+    exit(0)
+}
+
+if args[0] == "pair", args.count >= 3 {
+    guard let (leftPid, leftWin, leftWid) = resolveTarget(args[1]) else {
+        fail("could not find AX window for left target \(args[1])")
+    }
+    guard let (rightPid, rightWin, rightWid) = resolveTarget(args[2]) else {
+        fail("could not find AX window for right target \(args[2])")
+    }
+    let origSpaceId = listUserSpaces().currentSpaceId
+    let returnSpace = args.contains("--return-space")
+    var targetSpaceId = origSpaceId
+    if let dIdx = args.firstIndex(of: "--desktop"), dIdx + 1 < args.count, let dNum = Int(args[dIdx + 1]), dNum >= 1 {
+        targetSpaceId = ensureDesktopNumber(dNum)
+    }
+    let (okL, mL) = moveWindowToSpace(pid: leftPid, axWin: leftWin, wid: leftWid, targetSpaceId: targetSpaceId, targetRect: leftRect)
+    let (okR, mR) = moveWindowToSpace(pid: rightPid, axWin: rightWin, wid: rightWid, targetSpaceId: targetSpaceId, targetRect: rightRect)
+    if returnSpace && listUserSpaces().currentSpaceId != origSpaceId {
+        switchToSpace(origSpaceId)
+    }
+    if !okL || !okR {
+        fail("failed to move pair to spaceId \(targetSpaceId): left=(\(okL),\(mL)) right=(\(okR),\(mR))")
+    }
+    print("tiled pair -> spaceId=\(targetSpaceId) left=\(args[1])(\(mL)) right=\(args[2])(\(mR))")
+    exit(0)
+}
+
+fputs("Usage:\n  codex-tile status\n  codex-tile open <cwd> <shell_command>\n  codex-tile left|right <pid|wid:ID> [--desktop N] [--return-space]\n  codex-tile pair <left_pid|wid:ID> <right_pid|wid:ID> [--desktop N] [--return-space]\n  codex-tile auto --title <probe_title>\n", stderr)
+exit(2)

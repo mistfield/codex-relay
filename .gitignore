@@ -1,0 +1,30 @@
+# Local working files
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+.coverage*
+htmlcov/
+*.log
+*.bak
+*.tmp
+*.egg-info/
+dist/
+build/
+# Never check in profiles, launch state, shell startup files or session data.
+.env*
+.codex*/
+.zshrc*
+.relay-*/
+config.json
+config.toml
+auth.json
+sessions/
+*.jsonl
+*.sqlite*
+*.db
+*.pem
+*.key
+conversation.md

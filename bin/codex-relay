@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""Local Codex launcher: project selection, conversation history and managed client lifetime."""
+
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+from codex_accounts_ui import clean
+from codex_activity import (
+    live_locks,
+    publish_lock,
+    release_lock,
+    short_project_name,
+    write_private,
+)
+from codex_arguments import (
+    apply_launch_defaults,
+    check_copy_mode,
+    native_resume,
+    parse_codex_args,
+    parse_relay_argv,
+)
+from codex_history import build_handoff_markdown, build_handoff_prompt
+from codex_profiles import (
+    client_env,
+    discover_profiles,
+    ensure_config_symlink,
+    find_codex_bin,
+    invalidate_cache,
+    manage,
+    resolve_profile_dir,
+)
+from codex_selection import choose
+from codex_sessions import conversations, open_sessions, pick
+from codex_sessions import read_meta as inspect_session_meta
+from codex_settings import settings
+from codex_status import LaunchStatus
+
+TTY_RESET_SEQ = (
+    "\033[?2026l"
+    "\033[<u"
+    "\033[?2004l"
+    "\033[?1004l"
+    "\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l"
+    "\033[?1049l"
+    "\033[?25h"
+    "\033[0m"
+)
+
+
+def _load_nosleep_module():
+    ns_path = Path(__file__).resolve().parent / "codex-nosleep"
+    if not ns_path.is_file():
+        return None
+    loader = importlib.machinery.SourceFileLoader("codex_nosleep_mod", str(ns_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def set_terminal_title(title: str) -> None:
+    if sys.stdout.isatty() and sys.stderr.isatty() and os.getenv("TERM") != "dumb":
+        if os.environ.get("TERM_PROGRAM") == "Apple_Terminal":
+            sys.stderr.write(f"\033]1;{title}\007\033]2;\007")
+        else:
+            sys.stderr.write(f"\033]0;{title}\007")
+        sys.stderr.flush()
+
+
+def read_active_locks(locks_dir: Path) -> tuple[dict[str, int], set[str]]:
+    locked_accounts: dict[str, int] = {}
+    claimed_sessions: set[str] = set()
+    for data in live_locks(locks_dir, prune=True):
+        acc = str(data.get("account") or "")
+        if acc:
+            locked_accounts[acc] = locked_accounts.get(acc, 0) + 1
+        sid = data.get("session_id")
+        if sid:
+            claimed_sessions.add(str(sid))
+
+    return locked_accounts, claimed_sessions
+
+
+SESSION_OWNERS_TTL_SEC = 86400.0
+
+
+def record_session_owner(
+    locks_dir: Path,
+    session_id: str,
+    now_ts: float | None = None,
+) -> None:
+    if not session_id:
+        return
+    now = now_ts if now_ts is not None else time.time()
+    lock_file = locks_dir / ".owners.lock"
+    owners_file = locks_dir / ".session-owners"
+    f = None
+    try:
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        f = lock_file.open("a+", encoding="utf-8")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        owners: dict[str, dict] = {}
+        if owners_file.is_file():
+            try:
+                loaded = json.loads(owners_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    owners = loaded
+            except Exception:
+                owners = {}
+        pruned: dict[str, dict] = {}
+        for sid, info in owners.items():
+            if not isinstance(info, dict):
+                continue
+            ts_val = float(info.get("ts") or 0.0)
+            if (now - ts_val) <= SESSION_OWNERS_TTL_SEC:
+                pruned[str(sid)] = info
+        pruned[str(session_id)] = {"pid": os.getpid(), "ts": now}
+        write_private(owners_file, json.dumps(pruned, ensure_ascii=False))
+    except (OSError, ValueError, TypeError, OverflowError):
+        pass
+    finally:
+        if f is not None:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                f.close()
+            except OSError:
+                pass
+
+
+def read_foreign_owned_sessions(locks_dir: Path, since_ts: float) -> set[str]:
+    owners_file = locks_dir / ".session-owners"
+    if not owners_file.is_file():
+        return set()
+    try:
+        data = json.loads(owners_file.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    my_pid = os.getpid()
+    foreign: set[str] = set()
+    for sid, info in data.items():
+        if not isinstance(info, dict):
+            continue
+        try:
+            pid = int(info.get("pid") or 0)
+            ts_val = float(info.get("ts") or 0.0)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if pid not in (0, my_pid) and ts_val >= since_ts:
+            foreign.add(str(sid))
+    return foreign
+
+
+def parse_iso_timestamp(ts_str: str | None) -> float | None:
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        s = ts_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return dt.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def _iter_recent_rollouts(sessions_dir: Path, min_mtime: float) -> list[Path]:
+    if not sessions_dir.is_dir():
+        return []
+    found: list[Path] = []
+    for root, dirs, files in os.walk(sessions_dir):
+        for fn in files:
+            if not fn.endswith(".jsonl") or not fn.startswith("rollout-"):
+                continue
+            p = Path(root) / fn
+            try:
+                if p.stat().st_mtime >= min_mtime:
+                    found.append(p)
+            except OSError:
+                pass
+    return found
+
+
+def snapshot_sessions(profile_dir: Path, extra_paths: list[Path] | None = None) -> dict[str, int]:
+    snap: dict[str, int] = {}
+    sess_dir = profile_dir / "sessions"
+    cutoff = 0.0
+    for p in _iter_recent_rollouts(sess_dir, cutoff):
+        try:
+            snap[str(p)] = p.stat().st_size
+        except OSError:
+            pass
+    for ep in extra_paths or []:
+        try:
+            if ep.is_file():
+                snap[str(ep)] = ep.stat().st_size
+        except OSError:
+            pass
+    return snap
+
+
+def is_usage_limit_event(obj: dict, launch_ts: float) -> tuple[bool, str | None]:
+    if obj.get("type") != "event_msg":
+        return (False, None)
+    pl = obj.get("payload")
+    if not isinstance(pl, dict) or pl.get("type") != "task_complete":
+        return (False, None)
+    err = pl.get("error")
+    if not isinstance(err, dict):
+        return (False, None)
+
+    code = str(err.get("codex_error_info") or "").lower()
+    msg = str(err.get("message") or "")
+    # A status lookup failure or a transient rate-limit response is not proof of exhausted usage.
+    if code != "usage_limit_exceeded":
+        return (False, None)
+    ev_ts = parse_iso_timestamp(obj.get("timestamp"))
+    if ev_ts is not None and ev_ts < (launch_ts - 2.0):
+        return (False, None)
+
+    return (True, msg or code)
+
+
+def _restore_tty(saved_termios, *, reset_modes=True) -> None:
+    if saved_termios is not None:
+        try:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_termios)
+        except Exception:
+            pass
+    # A clean client has already left its alternate screen and ended synchronized output.
+    # Sending a second reset can pop the parent's terminal modes and trigger kitty warnings.
+    if not reset_modes or os.getenv("TERM") == "dumb":
+        return
+    if sys.stdout.isatty():
+        try:
+            sys.stdout.write(TTY_RESET_SEQ)
+            sys.stdout.flush()
+        except Exception:
+            pass
+    elif sys.stderr.isatty():
+        try:
+            sys.stderr.write(TTY_RESET_SEQ)
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
+def _chunk_has_new_turn(jsonl_path: Path, start_offset: int, min_ts: float) -> bool:
+    try:
+        with jsonl_path.open("rb") as f:
+            f.seek(max(0, start_offset))
+            for raw in f:
+                raw = raw.strip()
+                if not raw or not raw.endswith(b"}"):
+                    continue
+                if b'"task_started"' not in raw and b'"UserMessage"' not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if obj.get("type") != "event_msg":
+                    continue
+                pl = obj.get("payload")
+                if not isinstance(pl, dict):
+                    continue
+                ptype = pl.get("type")
+                is_turn = ptype == "task_started" or (
+                    ptype == "item_completed"
+                    and isinstance(pl.get("item"), dict)
+                    and pl["item"].get("type") == "UserMessage"
+                )
+                if not is_turn:
+                    continue
+                ev_ts = parse_iso_timestamp(obj.get("timestamp"))
+                if ev_ts is None or ev_ts >= min_ts:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def run_supervised_hop(
+    codex_bin: str,
+    cmd_args: list[str],
+    account_name: str,
+    profile_dir: Path,
+    is_default: bool,
+    target_dir: str,
+    locks_dir: Path,
+    explicit_resume_path: Path | None = None,
+    allow_existing_growth: bool = False,
+    source_id: str | None = None,
+    hud: LaunchStatus | None = None,
+) -> dict:
+    """
+    Run one Codex invocation directly attached to the real TTY while watching
+    its active root rollout-*.jsonl for usage_limit_exceeded.
+    """
+    ensure_config_symlink(profile_dir)
+    env = client_env(profile_dir, is_default)
+
+    def write_lock(directory, name, folder, cwd, session_id=None, rollout_path=None):
+        publish_lock(
+            directory,
+            account=name,
+            profile_dir=str(folder),
+            cwd=str(cwd),
+            session_id=session_id,
+            rollout_path=rollout_path,
+            source_session_id=source_id,
+        )
+        if session_id:
+            record_session_owner(directory, session_id)
+
+    extra_snap = [explicit_resume_path] if explicit_resume_path else []
+    pre_snap = snapshot_sessions(profile_dir, extra_paths=extra_snap)
+    baseline_sizes: dict[str, int] = dict(pre_snap)
+    known_offsets: dict[str, int] = dict(pre_snap)
+    seen_new_files: set[str] = set()
+    _, initial_claimed = read_active_locks(locks_dir)
+    seen_other_claims: set[str] = set(initial_claimed)
+    launch_ts = time.time()
+
+    write_lock(locks_dir, account_name, profile_dir, target_dir)
+
+    saved_termios = None
+    if sys.stdin.isatty():
+        try:
+            saved_termios = termios.tcgetattr(sys.stdin.fileno())
+        except Exception:
+            saved_termios = None
+
+    drain_sec = float(os.environ.get("CODEX_RELAY_DRAIN_SEC", "4.0"))
+    max_drain_sec = float(os.environ.get("CODEX_RELAY_MAX_DRAIN_SEC", "7.0"))
+
+    tracked_path: Path | None = None
+    tracked_sid: str | None = None
+    tracked_created_ts: float = 0.0
+    tracked_activity_ts: float = 0.0
+    switched_in_tui: bool = False
+    saw_writer_lock: bool = False
+    read_offset: int = 0
+    partial_buf: bytes = b""
+    saw_user_message = False
+    rejected_cache: dict[str, tuple[float, int]] = {}
+    writer_locks_dir = profile_dir / "thread-writer-locks"
+
+    def _has_writer_lock(sid: str | None) -> bool:
+        return bool(sid) and (writer_locks_dir / f"{sid}.lock").exists()
+
+    if explicit_resume_path:
+        sid, _meta = inspect_session_meta(explicit_resume_path, expected_cwd=None)
+        if not sid or (source_id and sid != source_id):
+            raise ValueError("The conversation changed before it could be opened.")
+        if sid:
+            ep_str = str(explicit_resume_path)
+            tracked_path = explicit_resume_path
+            tracked_sid = sid
+            tracked_created_ts = launch_ts
+            tracked_activity_ts = launch_ts
+            read_offset = pre_snap.get(ep_str, 0)
+            baseline_sizes[ep_str] = read_offset
+            known_offsets[ep_str] = read_offset
+            if _has_writer_lock(tracked_sid):
+                saw_writer_lock = True
+            write_lock(locks_dir, account_name, profile_dir, target_dir, tracked_sid, ep_str)
+
+    def discover_or_update_tracked(process_running: bool = True) -> None:
+        nonlocal tracked_path, tracked_sid, tracked_created_ts, tracked_activity_ts
+        nonlocal switched_in_tui, saw_writer_lock, read_offset, partial_buf, saw_user_message
+
+        if tracked_sid and _has_writer_lock(tracked_sid):
+            saw_writer_lock = True
+        if tracked_path is not None:
+            try:
+                cur_st = tracked_path.stat()
+                tracked_activity_ts = max(tracked_activity_ts, cur_st.st_mtime)
+                cur_key = str(tracked_path)
+                baseline_sizes[cur_key] = max(
+                    baseline_sizes.get(cur_key, 0), cur_st.st_size, read_offset
+                )
+            except OSError:
+                pass
+
+        _, active_claimed = read_active_locks(locks_dir)
+        seen_other_claims.update(active_claimed)
+        foreign_owned = read_foreign_owned_sessions(locks_dir, since_ts=launch_ts - 2.0)
+        blocked_sids = seen_other_claims | foreign_owned
+
+        sess_dir = profile_dir / "sessions"
+        candidates = _iter_recent_rollouts(sess_dir, launch_ts - 2.0)
+
+        best: tuple[float, float, Path, str, bool] | None = None
+        for p in candidates:
+            if tracked_path and p == tracked_path:
+                continue
+
+            pstr = str(p)
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+
+            prev_size = baseline_sizes.get(pstr)
+            is_brand_new = (pstr not in pre_snap) and (pstr not in seen_new_files)
+            if not is_brand_new and prev_size is not None and st.st_size <= prev_size:
+                continue
+
+            cache_key = (st.st_mtime, st.st_size)
+            if rejected_cache.get(pstr) == cache_key:
+                continue
+
+            sid, meta = inspect_session_meta(p, expected_cwd=target_dir)
+            if not sid or sid in blocked_sids:
+                rejected_cache[pstr] = cache_key
+                continue
+
+            meta_ts = parse_iso_timestamp(meta.get("timestamp") if meta else None)
+            if is_brand_new:
+                # Rule B: A newly launched tab must not claim an older rollout created before launch_ts
+                if meta_ts is not None and meta_ts < (launch_ts - 2.0):
+                    rejected_cache[pstr] = cache_key
+                    continue
+                cand_created_ts = meta_ts if meta_ts is not None else st.st_mtime
+                if tracked_path is not None and cand_created_ts <= tracked_created_ts + 0.2:
+                    continue
+                score_ts = max(cand_created_ts, st.st_mtime)
+            else:
+                if not (tracked_path is None and allow_existing_growth):
+                    min_turn_ts = max(launch_ts - 2.0, tracked_activity_ts - 0.5)
+                    if not _chunk_has_new_turn(p, prev_size or 0, min_ts=min_turn_ts):
+                        baseline_sizes[pstr] = st.st_size
+                        continue
+                cand_created_ts = st.st_mtime
+                score_ts = st.st_mtime
+                if tracked_path is not None and score_ts <= tracked_activity_ts:
+                    continue
+
+            if (
+                tracked_path is not None
+                and process_running
+                and saw_writer_lock
+                and not _has_writer_lock(sid)
+            ):
+                continue
+
+            if best is None or score_ts > best[0]:
+                best = (score_ts, cand_created_ts, p, sid, is_brand_new)
+
+        if best is not None:
+            score_ts, cand_created_ts, new_p, new_sid, is_brand_new = best
+            new_pstr = str(new_p)
+            if tracked_path is not None and new_p != tracked_path:
+                old_pstr = str(tracked_path)
+                known_offsets[old_pstr] = read_offset
+                try:
+                    old_sz = tracked_path.stat().st_size
+                except OSError:
+                    old_sz = 0
+                baseline_sizes[old_pstr] = max(baseline_sizes.get(old_pstr, 0), old_sz, read_offset)
+                switched_in_tui = True
+                saw_user_message = False
+
+            if is_brand_new:
+                seen_new_files.add(new_pstr)
+                start_off = known_offsets.get(new_pstr, 0)
+            else:
+                start_off = known_offsets.get(new_pstr, pre_snap.get(new_pstr, 0))
+
+            tracked_path = new_p
+            tracked_sid = new_sid
+            tracked_created_ts = cand_created_ts
+            tracked_activity_ts = max(cand_created_ts, score_ts)
+            read_offset = start_off
+            partial_buf = b""
+            try:
+                cur_sz = new_p.stat().st_size
+            except OSError:
+                cur_sz = start_off
+            baseline_sizes[new_pstr] = max(cur_sz, start_off)
+            if _has_writer_lock(tracked_sid):
+                saw_writer_lock = True
+            write_lock(locks_dir, account_name, profile_dir, target_dir, tracked_sid, new_pstr)
+
+    def scan_new_lines(final=False) -> tuple[bool, str | None, bool]:
+        """Returns (limit_hit, limit_msg, saw_activity)."""
+        nonlocal read_offset, partial_buf, saw_user_message
+        if not tracked_path or not tracked_path.is_file():
+            return (False, None, False)
+        try:
+            size = tracked_path.stat().st_size
+            if size <= read_offset and not (final and partial_buf):
+                return (False, None, False)
+            with tracked_path.open("rb") as f:
+                f.seek(read_offset)
+                chunk = f.read(max(0, size - read_offset))
+            read_offset += len(chunk)
+            t_pstr = str(tracked_path)
+            known_offsets[t_pstr] = read_offset
+            baseline_sizes[t_pstr] = max(baseline_sizes.get(t_pstr, 0), size, read_offset)
+        except OSError:
+            return (False, None, False)
+
+        data = partial_buf + chunk
+        lines = data.split(b"\n")
+        partial_buf = lines.pop()
+        if final and partial_buf:
+            lines.append(partial_buf)
+            partial_buf = b""
+
+        saw_cmd_activity = False
+        limit_hit = False
+        limit_msg: str | None = None
+
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict) or not isinstance(obj.get("payload"), dict):
+                continue
+            payload = obj["payload"]
+            if obj.get("type") == "event_msg" and (
+                payload.get("type") == "user_message"
+                or (
+                    payload.get("type") == "item_completed"
+                    and isinstance(payload.get("item"), dict)
+                    and payload["item"].get("type") == "UserMessage"
+                )
+            ):
+                saw_user_message = True
+            if (
+                obj.get("type") == "response_item"
+                and payload.get("type") == "message"
+                and payload.get("role") == "user"
+            ):
+                saw_user_message = True
+            hit, msg = is_usage_limit_event(obj, launch_ts)
+            if hit:
+                limit_hit = True
+                limit_msg = msg
+            elif obj.get("type") == "event_msg":
+                pl = obj.get("payload") or {}
+                if (
+                    pl.get("type") == "item_completed"
+                    and isinstance(pl.get("item"), dict)
+                    and pl["item"].get("type") == "CommandExecution"
+                ):
+                    saw_cmd_activity = True
+
+        return (limit_hit, limit_msg, saw_cmd_activity)
+
+    if hud:
+        hud.before_client()
+    old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    limit_triggered = False
+    interrupted_client = False
+    limit_msg: str | None = None
+    exit_code = 0
+
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [codex_bin, *cmd_args],
+            cwd=target_dir,
+            env=env,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )
+
+        while proc.poll() is None:
+            discover_or_update_tracked(process_running=True)
+            hit, msg, _ = scan_new_lines()
+            if hit:
+                limit_triggered = True
+                limit_msg = msg
+                # Brief drain so finishing child commands flush to rollout JSONL
+                t_start = time.monotonic()
+                t_deadline = t_start + drain_sec
+                t_hard_max = t_start + max_drain_sec
+                while time.monotonic() < t_deadline and proc.poll() is None:
+                    time.sleep(0.25)
+                    _, _, cmd_act = scan_new_lines()
+                    if cmd_act:
+                        t_deadline = min(t_hard_max, time.monotonic() + 1.5)
+
+                if proc.poll() is None:
+                    interrupted_client = True
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                break
+            time.sleep(0.5)
+
+        exit_code = proc.wait()
+
+        # Final sweep in case a fast non-interactive `codex exec` wrote usage_limit and exited between ticks
+        if not limit_triggered:
+            discover_or_update_tracked(process_running=False)
+            hit, msg, _ = scan_new_lines(final=True)
+            if hit:
+                limit_triggered = True
+                limit_msg = msg
+    finally:
+        if proc is not None and proc.poll() is None:
+            # If the watcher loses its lock file, keep the current client in the foreground.
+            print("Relay monitoring stopped. Waiting for the current client to exit.", file=sys.stderr)
+            proc.wait()
+        signal.signal(signal.SIGINT, old_sigint)
+        if limit_triggered:
+            _restore_tty(saved_termios, reset_modes=interrupted_client or exit_code != 0)
+
+    return {
+        "exit_code": exit_code,
+        "limit_triggered": limit_triggered,
+        "limit_msg": limit_msg,
+        "session_id": tracked_sid,
+        "rollout_path": tracked_path,
+        "switched_in_tui": switched_in_tui,
+        "saw_user_message": saw_user_message,
+    }
+
+
+def conversation_for_request(parsed, opts, base, folder):
+    """Resolve a concrete conversation before checking accounts or starting a client."""
+    explicit = opts["explicit_project"] or parsed["explicit_cd"]
+    if parsed["explicit_cd"] and "--all" in parsed["keys"]:
+        raise ValueError("Choose one project with --cd, or use --all to browse projects.")
+    if len(parsed["resume_request"]) > 1:
+        raise ValueError("Quote the extra resume request as one message.")
+    scope = None if "--all" in parsed["keys"] else folder
+    identity = parsed["identity"]
+    sid = parsed["resume_uuid"]
+    pinned = opts["account"]
+
+    def load():
+        return conversations(discover_profiles(base), project=scope, only=pinned)
+
+    if identity:
+        if sid:
+            matches = conversations(discover_profiles(base), lookup=sid)
+            if scope and explicit:
+                matches = [r for r in matches if r.cwd == scope or scope in r.cwd.parents]
+                if not matches:
+                    raise ValueError(
+                        f"Conversation {sid[:8]} was not found in {short_project_name(str(folder))}. "
+                        "Check the ID or open it from its own project."
+                    )
+        else:
+            matches = [row for row in load() if row.title.casefold() == identity.casefold()]
+        if not matches:
+            raise ValueError(
+                "Conversation not found. Run resume without an ID to browse local history."
+            )
+        if len(matches) != 1:
+            raise ValueError("Several conversations match. Choose one from the resume menu.")
+        item = matches[0]
+    elif "--last" in parsed["keys"]:
+        rows = load()
+        if not rows:
+            raise ValueError("No conversations found in this folder.")
+        item = rows[0]
+    else:
+        label = short_project_name(str(scope)) if scope else "all projects"
+        item = pick(load, label, base / ".relay-locks")
+        if item is None:
+            return None
+    if not item.cwd.is_dir():
+        raise ValueError(f"The original folder is unavailable: {clean(item.cwd)}")
+    if parsed["explicit_cd"] and item.cwd != folder:
+        raise ValueError("The requested --cd differs from the conversation's saved folder.")
+    if item.id in open_sessions(base / ".relay-locks"):
+        raise ValueError(
+            f"Conversation {item.id[:8]} is already open on this Mac. Return to its window."
+        )
+    return item
+
+
+def _tile(label):
+    if (
+        not (sys.stdout.isatty() and sys.stderr.isatty())
+        or os.getenv("CODEX_RELAY_SKIP_TILE") == "1"
+        or os.getenv("CODEX_RELAY_SKIP_POWER") == "1"
+    ):
+        return
+    tile = Path(__file__).resolve().with_name("codex-tile")
+    if not tile.is_file():
+        return
+    title = f"codex-tile-probe-{os.getpid()}"
+    set_terminal_title(title)
+    try:
+        time.sleep(0.06)
+        subprocess.run(
+            [str(tile), "auto", "--title", title],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=12,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        set_terminal_title(label)
+
+
+def _start_power(power, locks, can_prompt, hud):
+    process = None
+    try:
+        process = subprocess.Popen(
+            ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+    try:
+        hud.awake = power.relay_started(locks, can_prompt, before_prompt=hud.close)
+    except OSError as exc:
+        hud.close()
+        hud.awake = False
+        print(f"Could not set sleep protection: {exc}", file=sys.stderr)
+    return process
+
+
+def _finish_power(power, process, locks, can_prompt):
+    if process is not None:
+        try:
+            process.terminate()
+            process.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        except OSError:
+            pass
+    if power is not None:
+        power.relay_finished(locks, can_prompt)
+
+
+def run(argv):
+    opts, args = parse_relay_argv(argv)
+    base = Path(opts["accounts_dir"]).expanduser().resolve()
+    locks = base / ".relay-locks"
+    binary = find_codex_bin()
+    if args[:1] == ["acc"]:
+        return manage(args[1:], base, binary)
+    if args[:1] == ["nosleep"]:
+        power = _load_nosleep_module()
+        if not power:
+            raise ValueError("The Mac sleep helper is unavailable.")
+        return power.main(args[1:])
+
+    parsed = parse_codex_args(args, opts["cwd"])
+    folder = Path(parsed["explicit_cd"] or opts["cwd"]).expanduser().resolve()
+    pin = opts["account"]
+    if parsed["is_passthrough"]:
+        _, profile, default = resolve_profile_dir(pin, base)
+        if not folder.is_dir():
+            raise ValueError(f"Folder not found: {clean(folder)}")
+        if parsed["subcmd"] in ("login", "logout") and not any(
+            k in parsed["keys"] for k in ("--help", "-h")
+        ):
+            invalidate_cache(base)
+        if parsed["subcmd"] == "resume" and not pin and sys.stdout.isatty():
+            print(
+                "Local history: resume shows this project's conversations across accounts.\n",
+                flush=True,
+            )
+        os.chdir(folder)
+        os.execvpe(binary, [binary, *parsed["argv"]], client_env(profile, default))
+    if not folder.is_dir():
+        raise ValueError(f"Folder not found: {clean(folder)}")
+
+    conversation = None
+    if parsed["subcmd"] == "resume" and not parsed["is_remote"]:
+        conversation = conversation_for_request(parsed, opts, base, folder)
+        if conversation is None:
+            return 0
+        folder = conversation.cwd
+
+    project = clean(short_project_name(str(folder)))
+    can_prompt = sys.stdin.isatty() or bool(os.getenv("CODEX_NOSLEEP_PMSET_MOCK"))
+    source_id = conversation.id if conversation else None
+    owner = conversation.account if conversation else ""
+    config = settings()
+    if owner and not config.share_history:
+        if pin and pin != owner:
+            raise ValueError("Cross-account history is off. Resume with the original account.")
+        pin = owner
+    interactive = parsed["subcmd"] not in ("exec", "e", "review")
+    hud = LaunchStatus(enabled=interactive, inline="--no-alt-screen" in parsed["keys"])
+    auto_power = config.auto_no_sleep and os.getenv("CODEX_RELAY_SKIP_POWER") != "1"
+    helper = _load_nosleep_module() if auto_power or hud.enabled else None
+    power = process = None
+    exhausted = {}
+    started = False
+    next_source = None
+    pending_request = ""
+    try:
+        while True:
+            if hud.enabled and helper:
+                hud.awake = helper.is_sleep_disabled()
+            chosen = choose(
+                base,
+                binary,
+                folder,
+                pin=pin if not started else "",
+                preferred=owner if not started else "",
+                request_id=source_id,
+                exhausted=exhausted,
+                wait_approved=started,
+                hud=hud,
+            )
+            if chosen is None:
+                return 1
+            name = chosen["name"]
+            profile = Path(chosen["profile_dir"])
+            if not profile.is_dir():
+                raise ValueError(f"Profile {name} is no longer available.")
+            native = None
+            args = parsed["argv"]
+            request = pending_request
+            pending_request = ""
+            if conversation is not None and not started:
+                if not conversation.path.is_file():
+                    raise ValueError("The history changed. Reopen the conversation menu.")
+                if name == owner:
+                    args = native_resume(parsed, source_id)
+                    native = conversation.path
+                else:
+                    next_source = (conversation.path, owner)
+                    if parsed["resume_request"]:
+                        request = parsed["resume_request"][0][1]
+            if next_source is not None:
+                check_copy_mode(parsed)
+                path, old = next_source
+                if not config.share_history:
+                    raise ValueError("Cross-account history is off. Resume with the original account.")
+                hud.switching(old, name)
+                note, info = build_handoff_markdown(path, old, base, folder, source_id)
+                prompt = build_handoff_prompt(info["session_id"], note, path, request)
+                args = [*parsed["preserved_tui_flags"], prompt]
+                if not sys.stderr.isatty():
+                    reason = chosen.get("source_reason", "limit reached")
+                    print(
+                        f"New chat from local history  ·  account {old} ({reason}) → {name}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            cmd = apply_launch_defaults(args, parsed)
+            label = f"codex · {name} · {project}"
+            if not started:
+                if interactive and config.auto_tile:
+                    if hud.awake and not hud.visible:
+                        hud.show("")
+                    _tile(label)
+                if auto_power and helper:
+                    power = helper
+                    process = _start_power(power, locks, can_prompt, hud)
+                    if next_source is not None and not hud.visible:
+                        hud.switching(next_source[1], name)
+            set_terminal_title(label)
+            hud.launch()
+            result = run_supervised_hop(
+                codex_bin=binary,
+                cmd_args=cmd,
+                account_name=name,
+                profile_dir=profile,
+                is_default=bool(chosen.get("is_default", name == "1")),
+                target_dir=str(folder),
+                locks_dir=locks,
+                explicit_resume_path=native,
+                source_id=source_id,
+                allow_existing_growth=bool(native),
+                hud=hud,
+            )
+            started = True
+            if not result["limit_triggered"]:
+                status = int(result["exit_code"])
+                return status if status >= 0 else 128 - status
+            # Only an explicit usage denial in the active local conversation reaches this branch.
+            # Never re-run commands, audits or isolated workspaces in a different environment.
+            invalidate_cache(base)
+            check_copy_mode(parsed)
+            if (
+                native
+                and parsed["resume_request"]
+                and not result.get("saw_user_message")
+                and not result.get("switched_in_tui")
+            ):
+                # A denial can occur before the client writes the new turn to the old journal.
+                pending_request = parsed["resume_request"][0][1]
+            source_id = result.get("session_id")
+            path = result.get("rollout_path")
+            if not source_id or not path or not Path(path).is_file():
+                print("Usage limit reached. A local conversation was not saved.", file=sys.stderr)
+                return 1
+            if not config.share_history:
+                print(
+                    "Usage limit reached. Conversation saved. Use codex resume to return.",
+                    file=sys.stderr,
+                )
+                return 1
+            next_source = (Path(path), name)
+            reset = (chosen.get("primary") or {}).get("resetsAt") or 0
+            exhausted[name] = max(time.time() + 120, reset)
+            if hud.enabled:
+                hud.awake = bool(helper and helper.is_sleep_disabled())
+                hud.switching()
+            elif not sys.stderr.isatty():
+                print(f"Usage limit on account {name}. Conversation saved.", file=sys.stderr)
+            grace = max(0, float(os.environ.get("CODEX_RELAY_GRACE_SEC", "2")))
+            if grace:
+                time.sleep(grace)
+    finally:
+        try:
+            try:
+                hud.close()
+            finally:
+                release_lock(locks)
+        finally:
+            _finish_power(power, process, locks, can_prompt)
+
+
+def main(argv=None):
+    try:
+        return run(list(sys.argv[1:] if argv is None else argv))
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("Cancelled.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as error:
+        print(clean(error), file=sys.stderr)
+        return 2 if isinstance(error, ValueError) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
