@@ -330,11 +330,21 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             );
             let ts = now();
             let upcoming = next_reset(&rows, &live.busy, &req, ts);
+            // Retry at the earliest change, including a local cooldown. Show
+            // only a confirmed reset that belongs to this window's place in line.
+            let reservation = upcoming
+                .iter()
+                .filter(|(_, name)| {
+                    !excluded.contains(name)
+                        && !live.reserved.contains(name)
+                        && !ahead.iter().any(|entry| entry.pinned == *name)
+                })
+                .nth(live.pending_reservations);
             if approved {
                 lease.publish(
                     json!({"account":"","cwd":req.cwd,"queued_at":queued,"pinned_account":req.pin,
                     "requested_session_id":req.source,"power_active":req.continuing,
-                    "reserved_account":upcoming.get(ahead.len()).map(|p|&p.1)}),
+                    "reserved_account":reservation.map(|p|&p.1)}),
                 )?;
             }
             let delay = upcoming
@@ -342,11 +352,7 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
                 .map_or(30, |(at, _)| ((at - ts).ceil() as u64).max(1));
             Wait {
                 delay: Duration::from_secs(delay.min(activity::poll_secs())),
-                // A local cooldown is a reason to retry later, not a reset
-                // time reported by Codex. Never display it as one.
-                next_reset: upcoming
-                    .into_iter()
-                    .find(|(_, name)| !excluded.contains(name)),
+                next_reset: reservation.cloned(),
                 local: fingerprint(&entries),
                 external,
             }

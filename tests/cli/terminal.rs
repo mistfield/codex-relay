@@ -263,6 +263,58 @@ fn repeated_queue_cycles_keep_the_same_hud() {
     assert_eq!(l.count(), 0);
 }
 #[test]
+fn queue_shows_distinct_reservations_and_updates_when_the_first_window_leaves() {
+    let l = Lab::new();
+    l.status(["timed", "timed", "weekly"]);
+    let reset = (chrono::Local::now() + chrono::Duration::minutes(15)).timestamp();
+    let join = || {
+        let mut p = Pty::start(active(&l, &[]).env("TEST_RESET_AT", reset.to_string()));
+        p.until("Wait? [y/N]");
+        p.key("y");
+        p
+    };
+    let check = |p: &mut Pty, account: &str| {
+        let frame = p.until(&format!("account {account}"));
+        let file = l.locks.join(format!("{}.json", p.process.id()));
+        let lease: Value = serde_json::from_str(&read(file)).unwrap();
+        assert_eq!(lease["reserved_account"], account);
+        assert!(frame.contains("in queue · next reset"), "{frame:?}");
+    };
+    let mut first = join();
+    check(&mut first, "1");
+    let mut second = join();
+    check(&mut second, "2");
+    first.interrupt();
+    first.finish(130);
+    check(&mut second, "1");
+    second.interrupt();
+    second.finish(130);
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn queue_forecast_respects_pins_and_pending_reservations() {
+    let reset = (chrono::Local::now() + chrono::Duration::minutes(15)).timestamp();
+    for (earlier, expected) in [
+        (
+            json!({"queued_at":1,"pinned_account":"2","reserved_account":"2"}),
+            "account 1",
+        ),
+        (json!({"queued_at":1,"pinned_account":"2"}), "account 1"),
+        (json!({"queued_at":1}), "waiting for a free account"),
+    ] {
+        let l = Lab::new();
+        l.status(["timed", "timed", "weekly"]);
+        l.lock("", earlier);
+        let mut p = Pty::start(active(&l, &["1"]).env("TEST_RESET_AT", reset.to_string()));
+        p.until("Wait? [y/N]");
+        p.key("y");
+        let frame = p.until("in queue · ");
+        assert!(frame.contains(expected), "{frame:?}");
+        p.interrupt();
+        p.finish(130);
+    }
+}
+#[test]
 fn queued_handoff_shows_a_real_reset_and_resumes_in_the_same_screen() {
     let l = Lab::new();
     l.shared();

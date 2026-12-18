@@ -69,7 +69,7 @@ The picker reads local history. Relay checks availability only after you choose 
 ◷  in queue · next reset 22:54:18 · 03:49 · account 4
 ```
 
-In this example, account 4 has 3 minutes and 49 seconds until its next known reset, shown in local time. Relay checks again before launching. A different profile may become free sooner. If there is no confirmed reset time, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message. The title keeps the previous profile until the switch.
+Each waiting window shows the reset for its own place in the queue. In this example, account 4 has 3 minutes and 49 seconds until its next known reset, shown in local time. Relay checks again before launching. A different profile may become free sooner. If there is no confirmed reset time for this window, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message. The title keeps the previous profile until the switch.
 
 ### Read the limits view
 

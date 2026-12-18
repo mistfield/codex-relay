@@ -296,6 +296,7 @@ pub struct Availability {
     pub busy: Busy,
     pub current: String,
     pub reserved: HashSet<String>,
+    pub pending_reservations: usize,
     pub ready: Vec<String>,
 }
 pub fn available(
@@ -311,6 +312,7 @@ pub fn available(
         .map(|r| r.profile.name.clone())
         .collect();
     let mut reserved = HashSet::new();
+    let mut pending_reservations = 0;
     for entry in waiting {
         if let Some(i) = ready
             .iter()
@@ -319,6 +321,9 @@ pub fn available(
             reserved.insert(ready.remove(i));
         } else if !entry.reserved.is_empty() {
             reserved.insert(entry.reserved.clone());
+        } else if entry.pinned.is_empty() {
+            // A newly queued window may still be checking its first forecast.
+            pending_reservations += 1;
         }
     }
     ready.retain(|name| !reserved.contains(name));
@@ -326,6 +331,7 @@ pub fn available(
         busy,
         current,
         reserved,
+        pending_reservations,
         ready,
     }
 }
