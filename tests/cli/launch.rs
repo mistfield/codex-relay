@@ -1,0 +1,371 @@
+use super::*;
+
+#[test]
+fn clean_home_leaves_policy_to_codex() {
+    let l = Lab::new();
+    fs::remove_file(l.home.join(SETTINGS)).unwrap();
+    l.put(".codex/config.toml", "private settings");
+    l.run(&["2", "a request"], 0);
+    assert_eq!(l.argv("2"), [l.web.to_str().unwrap(), "a request"]);
+    assert!(!l.profile(2).join("config.toml").exists());
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn config_is_home_scoped_and_explicit_flags_win() {
+    let l = Lab::new();
+    l.settings(json!({"sandbox":"workspace-write","approval":"on-request"}));
+    fs::write(l.web.join("config.json"), r#"{"approval":"never"}"#).unwrap();
+    l.run(&["1", "one"], 0);
+    assert_eq!(
+        &l.argv("1")[1..],
+        ["-a", "on-request", "-s", "workspace-write", "one"]
+    );
+    for args in [
+        &["--sandbox", "read-only", "-a", "on-request"][..],
+        &["-p", "dev"],
+        &["--approve-for-me"],
+    ] {
+        l.run(args, 0);
+        assert_eq!(&l.argv("1")[1..], args);
+    }
+}
+#[test]
+fn invalid_settings_stop_before_probe() {
+    let l = Lab::new();
+    for input in ["{", "[]", r#"{"share_history":1}"#, r#"{"sandbox":"true"}"#] {
+        l.put(SETTINGS, input);
+        l.run(&[], 2);
+    }
+    assert!(l.activity("probes").is_empty());
+}
+#[test]
+fn admin_commands_do_not_need_probes() {
+    let l = Lab::new();
+    for args in [
+        &["--version"][..],
+        &["resume", "--help"],
+        &["login", "status"],
+        &["mcp", "list"],
+        &["doctor"],
+    ] {
+        l.run(args, 0);
+        assert_eq!(&l.argv("1")[1..], args);
+    }
+    assert!(l.activity("probes").is_empty());
+}
+#[test]
+fn numeric_names_and_reserved_words() {
+    let l = Lab::new();
+    fs::create_dir(l.base.join("01")).unwrap();
+    assert_eq!(l.run(&["acc", "list"], 0).lines().count(), 4);
+    for name in ["01", "00", "0", "99", "free"] {
+        l.run(&[name, "web"], 2);
+    }
+    for name in [
+        "web",
+        "../../other",
+        "app-server",
+        "acc",
+        "resume",
+        "1",
+        "0",
+    ] {
+        l.run(&["acc", "add", name], 2);
+    }
+    assert!(l.activity("launches").is_empty());
+}
+#[test]
+fn named_profile_and_project_in_either_order() {
+    let l = Lab::new();
+    fs::create_dir(l.base.join("work")).unwrap();
+    for args in [["work", "api"], ["api", "work"]] {
+        l.run(&args, 0);
+        assert_eq!(
+            l.argv("work"),
+            [l.home.join("Projects/service").to_str().unwrap()]
+        );
+    }
+}
+#[test]
+fn relative_working_directory_and_spaces() {
+    let l = Lab::new();
+    let folder = l.web.join("a b");
+    fs::create_dir(&folder).unwrap();
+    for args in [
+        &["web", "--cd=a b"][..],
+        &["web", "-C", "a b"],
+        &["web", "-Ca b"],
+    ] {
+        l.run(args, 0);
+        let argv = l.argv("1");
+        assert_eq!(Path::new(&argv[0]), folder);
+        assert!(
+            argv[1..]
+                .iter()
+                .any(|s| s.ends_with(folder.to_str().unwrap()))
+        );
+    }
+    assert!(l.run(&["-C", "nowhere"], 2).contains("Folder not found"));
+    l.run(&["-C"], 2);
+}
+#[test]
+fn manual_profile_and_status_propagate() {
+    let l = Lab::new();
+    run(
+        l.cmd(&["2", "web", "exec", "say hello"])
+            .env("CLIENT_EXIT", "7"),
+        7,
+    );
+    assert_eq!(&l.argv("2")[1..], ["exec", "say hello"]);
+    assert_eq!(l.activity("probes"), ["2"]);
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn pipe_has_no_email_color_or_error_details() {
+    let l = Lab::new();
+    l.status(["ok", "error", "weekly"]);
+    l.lock("2", json!({"session_id":SID2}));
+    let text = run(l.cmd(&["acc", "list"]).env("CODEX_THREAD_ID", SID2), 0);
+    assert_eq!(text.lines().count(), 4);
+    for expected in ["*2", "BUSY", "web", "READY", "WEEK LIMIT"] {
+        assert!(text.contains(expected), "{text}");
+    }
+    for hidden in ["@example", "offline", "plus", "\x1b", "ERR"] {
+        assert!(!text.contains(hidden));
+    }
+}
+#[test]
+fn manual_profile_is_not_substituted() {
+    let l = Lab::new();
+    l.lock("2", json!({}));
+    assert!(l.run(&["2"], 1).contains("unavailable"));
+    assert!(l.activity("launches").is_empty() && l.activity("probes").is_empty());
+}
+#[test]
+fn automatic_selection_skips_busy_profiles() {
+    let l = Lab::new();
+    l.lock("1", json!({}));
+    l.status(["ok", "five", "ok"]);
+    l.run(&["web", "-m", "example", "мой текст"], 0);
+    assert_eq!(&l.argv("3")[1..], ["-m", "example", "мой текст"]);
+    assert!(!l.activity("probes").contains(&"1".into()));
+    assert_eq!(l.count(), 1);
+}
+#[test]
+fn busy_or_unverified_profiles_cannot_start() {
+    let l = Lab::new();
+    for cases in [
+        ["guest", "api", "missing"],
+        ["five", "deny", "weekly"],
+        ["missing", "error", "five"],
+    ] {
+        l.status(cases);
+        assert!(l.run(&[], 1).contains("codex acc list"));
+    }
+    assert!(l.activity("launches").is_empty());
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn transient_failure_gets_one_retry_when_all_other_checks_fail() {
+    let l = Lab::new();
+    l.status(["five", "transient", "weekly"]);
+    l.run(&[], 0);
+    let mut probes = l.activity("probes");
+    probes.sort();
+    assert_eq!(probes, ["1", "2", "2", "3"]);
+    assert_eq!(l.activity("launches"), ["2"]);
+}
+#[test]
+fn cache_contains_no_identity_and_is_only_a_hint() {
+    let l = Lab::new();
+    l.run(&["acc", "list"], 0);
+    let path = l.base.join(".relay-cache/profiles.json");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        path.parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let data = read(&path);
+    for private in ["email", "@example.org", "plus"] {
+        assert!(!data.contains(private));
+    }
+    l.put("probes", "");
+    l.run(&[], 0);
+    assert_eq!(l.activity("probes"), ["1"]);
+    l.status(["weekly", "five", "ok"]);
+    l.run(&[], 0);
+    assert_eq!(l.activity("launches"), ["1", "3"]);
+}
+#[test]
+fn replacing_a_profile_invalidates_the_cache() {
+    let l = Lab::new();
+    l.run(&["acc", "list"], 0);
+    fs::rename(l.profile(2), l.base.join(".older")).unwrap();
+    fs::create_dir(l.profile(2)).unwrap();
+    l.put("probes", "");
+    l.run(&[], 0);
+    assert_eq!(l.activity("probes").len(), 3);
+}
+#[test]
+fn queue_reserves_only_the_pinned_slot() {
+    let l = Lab::new();
+    l.lock("", json!({"pinned_account":"2","queued_at":1}));
+    let rows = l.run(&["acc", "list"], 0);
+    assert!(rows.contains("RESERVED"));
+    l.run(&["2"], 1);
+    l.run(&["1"], 0);
+    assert_eq!(l.activity("launches"), ["1"]);
+}
+#[test]
+fn malformed_and_stale_locks_are_ignored() {
+    let l = Lab::new();
+    for (name, data) in [
+        ("broken", "{"),
+        ("list", "[]"),
+        ("bad", r#"{"pid":true,"account":"1"}"#),
+        ("2147483647", r#"{"pid":2147483647,"account":"1"}"#),
+    ] {
+        fs::write(l.locks.join(format!("{name}.json")), data).unwrap();
+    }
+    assert!(!l.run(&["acc", "list"], 0).contains("BUSY"));
+    assert_eq!(l.count(), 4);
+    l.run(&[], 0);
+    assert!(!l.locks.join("2147483647.json").exists());
+    assert_eq!(l.activity("launches"), ["1"]);
+}
+#[test]
+fn launch_is_blocked_if_a_reservation_cannot_be_published() {
+    let l = Lab::new();
+    fs::create_dir(l.locks.join(".select.lock")).unwrap();
+    l.run(&[], 1);
+    assert!(l.activity("launches").is_empty());
+}
+#[test]
+fn three_launchers_choose_distinct_profiles() {
+    let l = Lab::new();
+    let jobs: Vec<_> = (0..3)
+        .map(|_| l.cmd(&[]).env("HOLD", "yes").spawn().unwrap())
+        .collect();
+    wait_for(|| l.activity("launches").len() == 3);
+    assert_eq!(l.run(&["acc", "list"], 0).matches("BUSY").count(), 3);
+    l.run(&[], 1);
+    l.put("release", "");
+    for job in jobs {
+        assert!(job.wait_with_output().unwrap().status.success());
+    }
+    assert_eq!(l.count(), 0);
+    let mut ids = l.activity("launches");
+    ids.sort();
+    assert_eq!(ids, ["1", "2", "3"]);
+}
+#[test]
+fn login_clears_an_inherited_profile_and_invalidates_cache() {
+    let l = Lab::new();
+    l.run(&["acc", "list"], 0);
+    run(
+        l.cmd(&["acc", "login", "1"])
+            .env("CODEX_HOME", l.profile(3))
+            .env("CLIENT_EXIT", "8"),
+        8,
+    );
+    assert_eq!(l.activity("launches"), ["1"]);
+    assert!(!l.base.join(".relay-cache/profiles.json").exists());
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn daemon_restart_failure_has_the_right_exit_code() {
+    let l = Lab::new();
+    assert!(
+        run(l.cmd(&["acc", "login", "2"]).env("DAEMON_EXIT", "8"), 8)
+            .contains("daemon restart failed")
+    );
+    assert_eq!(l.activity("launches"), ["2", "2"]);
+    assert_eq!(&l.argv("2")[1..], ["app-server", "daemon", "restart"]);
+}
+#[test]
+fn incomplete_signup_can_be_retried() {
+    let l = Lab::new();
+    l.settings(json!({"share_config":true}));
+    l.put(".codex/config.toml", "settings");
+    assert!(run(l.cmd(&["acc", "add", "work"]).env("CLIENT_EXIT", "7"), 7).contains("retry"));
+    assert!(!l.base.join("work").exists());
+    assert_eq!(fs::read_dir(l.base.join(".archive")).unwrap().count(), 1);
+    l.run(&["acc", "add", "work"], 0);
+    assert_eq!(
+        fs::read_link(l.base.join("work/config.toml")).unwrap(),
+        l.profile(1).join("config.toml")
+    );
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn keep_profile_specific_configuration() {
+    let l = Lab::new();
+    l.settings(json!({"share_config":true}));
+    l.put(".codex/config.toml", "default");
+    l.put(".codex-accounts/1/config.toml", "custom");
+    l.run(&["2"], 0);
+    assert_eq!(read(l.profile(2).join("config.toml")), "custom");
+}
+#[test]
+fn archive_moves_the_entire_profile_only_when_idle() {
+    let l = Lab::new();
+    l.put(".codex-accounts/1/keep", "contents");
+    let lock = l.lock("2", json!({}));
+    for args in [&["acc", "rm", "--force", "2"][..], &["acc", "login", "2"]] {
+        assert!(l.run(args, 2).contains("busy"));
+    }
+    fs::remove_file(lock).unwrap();
+    assert!(l.run(&["acc", "rm", "2"], 0).contains("Cancelled"));
+    assert!(l.profile(2).is_dir());
+    l.run(&["acc", "rm", "-f", "2"], 0);
+    let dir = fs::read_dir(l.base.join(".archive"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!l.profile(2).exists());
+    assert_eq!(read(dir.join("1/keep")), "contents");
+}
+#[test]
+fn archive_rejects_profile_replaced_during_confirmation() {
+    let l = Lab::new();
+    let mut p = l
+        .cmd(&["acc", "rm", "2"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = p.stdout.take().unwrap();
+    let mut data = vec![0u8; "Archive profile 2".len()];
+    stdout.read_exact(&mut data).unwrap();
+    fs::rename(l.profile(2), l.base.join(".original")).unwrap();
+    fs::create_dir(l.profile(2)).unwrap();
+    p.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let output = p.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("changed"));
+    assert!(l.profile(2).exists());
+}
+#[test]
+fn archive_does_not_follow_links() {
+    let l = Lab::new();
+    symlink(&l.web, l.base.join("linked")).unwrap();
+    l.run(&["acc", "rm", "-f", "linked"], 2);
+    assert!(l.base.join("linked").is_symlink() && l.web.is_dir());
+}
+#[test]
+fn busy_and_expired_waiters() {
+    let l = Lab::new();
+    l.lock(
+        "",
+        json!({"queued_at":1,"updated_at":1,"reserved_account":"1"}),
+    );
+    l.run(&[], 0);
+    assert_eq!(l.activity("launches"), ["1"]);
+}

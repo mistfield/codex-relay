@@ -1,0 +1,447 @@
+use super::*;
+use std::{
+    fs::File,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::CommandExt,
+    },
+    process::Child,
+    ptr,
+};
+
+const ENTER: &str = "\x1b[?1049h";
+const EXIT: &str = "\x1b[?1049l";
+const CHECK: &str = "checking accounts";
+const AWAKE: &str = "no-sleep active";
+
+struct Pty {
+    master: File,
+    slave: File,
+    initial: libc::termios,
+    process: Child,
+    bytes: Vec<u8>,
+    seen: usize,
+}
+fn attributes(file: &File) -> libc::termios {
+    let mut term = std::mem::MaybeUninit::uninit();
+    // SAFETY: tcgetattr succeeds before we read the initialized structure.
+    unsafe {
+        assert_eq!(libc::tcgetattr(file.as_raw_fd(), term.as_mut_ptr()), 0);
+        term.assume_init()
+    }
+}
+impl Pty {
+    fn start(cmd: &mut Command) -> Self {
+        let (mut m, mut s) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 20,
+            ws_col: 88,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: both FDs belong to this test. Only stdio goes to the child.
+        let (master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(&mut m, &mut s, ptr::null_mut(), ptr::null_mut(), &mut size),
+                0
+            );
+            for fd in [m, s] {
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            (File::from_raw_fd(m), File::from_raw_fd(s))
+        };
+        let initial = attributes(&slave);
+        let process = cmd
+            .process_group(0)
+            .env("TERMINAL_CLIENT", "yes")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            master,
+            slave,
+            initial,
+            process,
+            bytes: vec![],
+            seen: 0,
+        }
+    }
+    fn resize(&self, cols: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            assert_eq!(
+                libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &size),
+                0
+            );
+        }
+    }
+    fn pump(&mut self) -> bool {
+        let mut fd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut fd, 1, 50) } <= 0 {
+            return false;
+        }
+        let mut buf = [0u8; 16384];
+        let n = self.master.read(&mut buf).unwrap();
+        self.bytes.extend_from_slice(&buf[..n]);
+        n > 0
+    }
+    fn until(&mut self, needle: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.pump();
+            let frame = String::from_utf8_lossy(&self.bytes[self.seen..]);
+            if frame.contains(needle) {
+                self.seen = self.bytes.len();
+                return frame.into_owned();
+            }
+            assert!(
+                Instant::now() < end && self.process.try_wait().unwrap().is_none(),
+                "Expected {needle:?}, got {frame:?}"
+            );
+        }
+    }
+    fn key(&mut self, keys: &str) {
+        self.master.write_all(keys.as_bytes()).unwrap();
+    }
+    fn interrupt(&mut self) {
+        unsafe {
+            libc::kill(self.process.id() as i32, libc::SIGINT);
+        }
+    }
+    fn finish(mut self, code: i32) -> String {
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.process.try_wait().unwrap().is_none() {
+            self.pump();
+            assert!(
+                Instant::now() < end,
+                "hung client: {:?}",
+                String::from_utf8_lossy(&self.bytes)
+            );
+        }
+        while self.pump() {}
+        let text = String::from_utf8_lossy(&self.bytes).into_owned();
+        assert_eq!(self.process.wait().unwrap().code(), Some(code), "{text:?}");
+        let final_state = attributes(&self.slave);
+        assert_eq!(self.initial.c_lflag, final_state.c_lflag);
+        assert_eq!(self.initial.c_iflag, final_state.c_iflag);
+        assert_eq!(self.initial.c_cc, final_state.c_cc);
+        assert!(!text.contains("\x1b[3J"));
+        assert_eq!(
+            text.matches("\x1b[?25h").count(),
+            text.matches("\x1b[?25l").count(),
+            "{text:?}"
+        );
+        text
+    }
+}
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if self.process.try_wait().ok().flatten().is_none() {
+            unsafe {
+                libc::kill(-(self.process.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.process.wait();
+        }
+    }
+}
+fn active(l: &Lab, args: &[&str]) -> Command {
+    let mut cmd = l.cmd(args);
+    cmd.env("CODEX_NOSLEEP_FAKE_STATE", "1")
+        .env("CODEX_HUD_FONT", "0");
+    cmd
+}
+
+#[test]
+fn every_switch_uses_a_single_temporary_screen() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    l.limited(2, SID2);
+    let out = Pty::start(active(&l, &["web"]).env("PROBE_DELAY", "0.21")).finish(0);
+    for value in [
+        AWAKE,
+        CHECK,
+        "switching  1 → 2",
+        "switching  2 → 3",
+        "codex · 3 · web",
+        "CLIENT 3",
+    ] {
+        assert!(out.contains(value), "{out:?}");
+    }
+    for hidden in [
+        "Waiting",
+        "Usage limit",
+        "session",
+        "Full Access",
+        "checking in",
+        "New chat",
+        "\n",
+        SID1,
+        SID2,
+        "\x1b[?2026l",
+    ] {
+        assert!(!out.contains(hidden), "{out:?}");
+    }
+    assert_eq!(out.matches(ENTER).count(), 6);
+    assert_eq!(out.matches(EXIT).count(), 6);
+    assert_eq!(l.activity("launches"), ["1", "2", "3"]);
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn repeated_queue_cycles_keep_the_same_hud() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    l.status(["ok", "five", "weekly"]);
+    let mut p = Pty::start(active(&l, &[]).env("CODEX_RELAY_WAIT_POLL_SEC", "1"));
+    p.until("CLIENT 1");
+    let end = Instant::now() + Duration::from_secs(10);
+    while l.activity("probes").iter().filter(|s| *s == "2").count() < 4 {
+        p.pump();
+        assert!(Instant::now() < end);
+    }
+    assert_eq!(l.count(), 1);
+    l.put("probe-2", "ok");
+    let out = p.finish(0);
+    let wait = out
+        .split_once("CLIENT 1")
+        .unwrap()
+        .1
+        .split_once("CLIENT 2")
+        .unwrap()
+        .0;
+    assert_eq!(wait.matches(ENTER).count(), 2);
+    assert!(wait.matches(CHECK).count() >= 4);
+    assert!(wait.contains(AWAKE) && wait.contains("switching  1 → 2"));
+    for s in [
+        "\r",
+        "\n",
+        "Waiting",
+        "checking in",
+        "next check",
+        "reset",
+        "limit",
+        SID1,
+    ] {
+        assert!(!wait.contains(s));
+    }
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn client_left_in_synchronized_output_gets_reset() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    l.put("interrupt-1", "");
+    let out = Pty::start(&mut active(&l, &[])).finish(0);
+    assert!(out.contains("\x1b[?2026l") && out.contains("\x1b[?1049l\x1b[?25h"));
+    assert!(out.contains("CLIENT 2"));
+}
+#[test]
+fn interrupted_probe_closes_hud_and_leaves_no_lease() {
+    let l = Lab::new();
+    l.status(["slow"; 3]);
+    let mut p = Pty::start(&mut active(&l, &[]));
+    p.until(CHECK);
+    p.interrupt();
+    let out = p.finish(130);
+    assert!(out.rsplit_once(EXIT).unwrap().1.contains("Cancelled"));
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn errors_appear_after_terminal_is_restored() {
+    let l = Lab::new();
+    l.status(["guest", "api", "missing"]);
+    let out = Pty::start(active(&l, &[]).env("PROBE_DELAY", "0.3")).finish(1);
+    let err = out.rsplit_once(EXIT).unwrap().1;
+    assert!(err.contains("No verified usage data") && !err.contains(CHECK));
+}
+#[test]
+fn no_alt_screen_is_a_single_inline_status() {
+    let l = Lab::new();
+    let out = Pty::start(
+        l.cmd(&["--no-alt-screen"])
+            .env("PROBE_DELAY", "0.35")
+            .env("INLINE_CLIENT", "yes"),
+    )
+    .finish(0);
+    let before = out.split_once("CLIENT").unwrap().0;
+    assert!(before.contains(CHECK) && before.contains("\r\x1b[2K"));
+    assert!(!before.contains(AWAKE) && !before.contains("\x1b[H") && !before.contains(ENTER));
+}
+#[test]
+fn no_sleep_off_never_shows_the_active_label() {
+    let l = Lab::new();
+    let out = Pty::start(l.cmd(&[]).env("PROBE_DELAY", "0.28")).finish(0);
+    assert!(out.contains(CHECK) && !out.contains(AWAKE));
+}
+#[test]
+fn queue_consent_is_erased_and_cancellation_releases_the_slot() {
+    let l = Lab::new();
+    for id in ["1", "2", "3"] {
+        l.lock(id, json!({}));
+    }
+    let mut p = Pty::start(&mut active(&l, &[]));
+    p.until("Wait? [y/N]");
+    p.key("Y");
+    p.until(CHECK);
+    assert_eq!(l.count(), 4);
+    p.interrupt();
+    let text = p.finish(130);
+    assert!(text.contains("\r\x1b[2K") && !text.contains("Waiting #"));
+    assert_eq!(l.count(), 3);
+}
+#[test]
+fn decline_wait_does_not_launch_another_profile() {
+    let l = Lab::new();
+    l.lock("2", json!({}));
+    let mut p = Pty::start(&mut active(&l, &["2"]));
+    p.until("Account 2 unavailable. Wait? [y/N]");
+    p.key("\r");
+    p.finish(1);
+    assert!(l.activity("launches").is_empty() && l.activity("probes").is_empty());
+}
+#[test]
+fn account_tabs_show_emails_only_on_request() {
+    let l = Lab::new();
+    l.status(["ok", "error", "weekly"]);
+    l.lock("2", json!({}));
+    let mut p = Pty::start(&mut l.cmd(&["acc", "list"]));
+    let first = p.until("Limits unavailable for 2");
+    assert!(
+        first.contains("[Limits]") && first.contains("WEEK LEFT") && !first.contains("@example")
+    );
+    p.key("\t");
+    p.until("test2@example.org");
+    p.key("\x1b[B");
+    p.until(">  2");
+    p.key("\r");
+    p.until("Could not fetch rate limits.");
+    p.key("\x1b");
+    p.until("[Accounts]");
+    p.key("w");
+    p.until("RESET AT");
+    p.resize(47, 12);
+    p.until("w timers");
+    p.key("q");
+    p.finish(0);
+    assert_eq!(l.activity("probes").len(), 3);
+}
+#[test]
+fn accounts_can_be_closed_while_a_probe_is_blocked() {
+    let l = Lab::new();
+    l.status(["slow"; 3]);
+    let mut p = Pty::start(&mut l.cmd(&["acc", "list"]));
+    p.until("CHECKING");
+    p.key("\t");
+    p.until("[Accounts]");
+    p.key("q");
+    p.finish(0);
+    assert!(!l.base.join(".relay-cache/profiles.json").exists());
+}
+#[test]
+fn account_refresh_does_not_move_selection() {
+    let l = Lab::new();
+    let mut p = Pty::start(l.cmd(&["acc", "list"]).env("PROBE_DELAY", "0.2"));
+    p.until("Next → 1");
+    p.key("j");
+    p.until(">  2");
+    l.status(["ok", "ok", "weekly"]);
+    p.key("r");
+    p.until("Checking accounts");
+    let result = p.until("Next → 1");
+    assert!(result.contains(">  2") && result.contains("WEEK LIMIT"));
+    p.key("q");
+    p.finish(0);
+    assert_eq!(l.activity("probes").len(), 6);
+}
+#[test]
+fn local_occupancy_changes_without_extra_network_requests() {
+    let l = Lab::new();
+    let mut p = Pty::start(&mut l.cmd(&["acc", "list"]));
+    p.until("Next → 1");
+    l.lock("1", json!({}));
+    let active = p.until("BUSY");
+    assert!(active.contains("Next → 2"));
+    p.key("q");
+    p.finish(0);
+    assert_eq!(l.activity("probes").len(), 3);
+}
+#[test]
+fn picker_handles_unicode_search() {
+    let l = Lab::new();
+    l.log(1, SID1, "Первая серия", &l.web);
+    l.log(2, SID2, "Вторая серия", &l.web);
+    let mut p = Pty::start(&mut l.cmd(&["web", "resume"]));
+    p.until("1/2");
+    p.key("/ВТОрая\r");
+    p.until("1/1");
+    p.key("\r");
+    p.finish(0);
+    assert_eq!(l.argv("2")[2], SID2);
+}
+#[test]
+fn picker_resize_quit_needs_no_network() {
+    let l = Lab::new();
+    l.log(1, SID1, "One", &l.web);
+    l.log(2, SID2, "Two", &l.web);
+    let mut p = Pty::start(&mut l.cmd(&["2", "web", "resume"]));
+    let frame = p.until("1/1");
+    assert!(!frame.contains("One"));
+    p.resize(38, 10);
+    p.until("Resume");
+    p.key("q");
+    p.finish(0);
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+}
+#[test]
+fn open_rows_are_visible_but_cannot_be_selected() {
+    let l = Lab::new();
+    l.log(1, SID1, "One", &l.web);
+    l.lock("1", json!({"session_id":SID1}));
+    let mut p = Pty::start(&mut l.cmd(&["resume"]));
+    p.until("OPEN");
+    p.key("\r");
+    p.until("Already open");
+    p.key("q");
+    p.finish(0);
+    assert!(l.activity("probes").is_empty());
+}
+#[test]
+fn all_projects_picker_opens_the_saved_directory() {
+    let l = Lab::new();
+    let service = l.web.with_file_name("service");
+    l.log(1, SID1, "One", &service);
+    let mut p = Pty::start(&mut l.cmd(&["web", "resume", "--all"]));
+    p.until("api  ·  One");
+    p.key("\r");
+    p.finish(0);
+    assert_eq!(l.argv("1"), [service.to_str().unwrap(), "resume", SID1]);
+}
+#[test]
+fn preview_never_reads_settings_or_starts_the_client() {
+    let l = Lab::new();
+    l.put(SETTINGS, "invalid");
+    let mut p = Pty::start(
+        l.cmd(&["--demo"])
+            .env_remove("NO_COLOR")
+            .env("CODEX_HUD_FONT", "1"),
+    );
+    let first = p.until(CHECK);
+    assert!(first.contains("\x1b[32m\u{e900}") && first.contains("\x1b[33m\u{e910}"));
+    p.until("switching  2 → 3");
+    let out = p.finish(0);
+    assert_eq!(out.matches(ENTER).count(), 1);
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+}

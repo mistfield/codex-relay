@@ -1,0 +1,24 @@
+[package]
+name = "codex-relay"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A local Codex CLI launcher for macOS with profile selection and conversation search"
+repository = "https://github.com/mistfield/codex-relay"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+unicode-width = "0.2"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
