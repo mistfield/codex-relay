@@ -443,5 +443,40 @@ fn preview_never_reads_settings_or_starts_the_client() {
     p.until("switching  2 → 3");
     let out = p.finish(0);
     assert_eq!(out.matches(ENTER).count(), 1);
+    assert!(!out.contains("\x1b[22;0t") && !out.contains("codex · 2 · web"));
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+}
+
+#[test]
+fn kitty_preview_follows_the_switch_and_restores_the_title() {
+    let l = Lab::new();
+    let mut p = Pty::start(l.cmd(&["--demo"]).env("TERM", "xterm-kitty"));
+    let check = p.until(CHECK);
+    assert!(check.contains("\x1b[22;0t\x1b]0;codex · 2 · web\x07"));
+    let switched = p.until("switching  2 → 3");
+    assert!(switched.contains("\x1b]0;codex · 3 · web\x07"));
+    p.resize(12, 2);
+    let small = p.until("switching");
+    assert!(small.contains("no-sleep") && !small.contains('…'));
+    p.resize(1, 1);
+    p.until("\x1b[H\x1b[K\x1b[J");
+    p.resize(88, 20);
+    p.until("switching  2 → 3");
+    let out = p.finish(0);
+    assert_eq!(out.matches(ENTER).count(), 1);
+    assert_eq!(out.matches(EXIT).count(), 1);
+    assert!(out.ends_with("\x1b[23;0t"));
+    assert!(!out.contains(['\r', '\n']));
+}
+
+#[test]
+fn cancelling_the_kitty_preview_restores_the_title_and_cursor() {
+    let l = Lab::new();
+    let mut p = Pty::start(l.cmd(&["--demo"]).env("TERM", "xterm-kitty"));
+    p.until(CHECK);
+    p.interrupt();
+    let out = p.finish(130);
+    assert_eq!(out.matches("\x1b[22;0t").count(), 1);
+    assert_eq!(out.matches("\x1b[23;0t").count(), 1);
+    assert!(out.contains("\x1b[?1049l\x1b[23;0t"));
 }

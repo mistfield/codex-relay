@@ -20,7 +20,7 @@ source "$HOME/.local/bin/codex-relay.zsh"
 codex --demo
 ```
 
-The four-second demo runs offline. It simulates sleep protection and a profile switch without touching your accounts or power settings.
+The four-second demo runs offline. In Kitty, watch the title change from `codex · 2 · web` to `codex · 3 · web` as the second line switches. The demo leaves your accounts and power settings alone.
 
 For your first sign-in, run `command codex login`. If you already use Codex, try `codex acc list`. Add this line to `~/.zshrc` to enable Relay in new tabs.
 
@@ -136,13 +136,15 @@ Codex handles sign-in and usage checks. Relay stores no email addresses in the u
 
 ## Update or uninstall
 
-From the checkout, run the following to update and verify the installed files. Existing windows keep running their original version.
+Run these commands from the checkout to update and verify the installed files.
 
 ```sh
 git pull --ff-only
 ./install.sh
 ./install.sh check
 ```
+
+New launches use the update immediately. If an older window still prints `Waiting #1`, let that session finish. You can try `codex --demo` in another tab without interrupting it.
 
 To uninstall, turn off any manual protection with `codex nosleep off`, remove the `source` line from `~/.zshrc`, then run `./install.sh uninstall`. Open a fresh tab. Profiles and conversations remain on disk.
 

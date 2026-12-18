@@ -1,5 +1,5 @@
 //! A single transient frame between clients. Never clear the user's main buffer.
-use super::{ENTER, EXIT, clean, clip, color, err, interactive, size};
+use super::{ENTER, EXIT, clean, clip, color, err, interactive, size, title};
 use crate::runtime::{home, pause};
 use anyhow::Result;
 use std::{
@@ -7,18 +7,19 @@ use std::{
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthStr;
 
 pub const TICK: Duration = Duration::from_millis(125);
 const CHECKING: &str = "checking accounts";
 
+fn kitty() -> bool {
+    env::var_os("KITTY_WINDOW_ID").is_some()
+        || env::var("TERM").is_ok_and(|term| term.contains("kitty"))
+}
 fn hud_font() -> bool {
     match env::var("CODEX_HUD_FONT") {
         Ok(setting) => setting == "1",
-        Err(_) => {
-            (env::var_os("KITTY_WINDOW_ID").is_some()
-                || env::var("TERM").is_ok_and(|term| term.contains("kitty")))
-                && home().join("Library/Fonts/CodexHUDv4.ttf").is_file()
-        }
+        Err(_) => kitty() && home().join("Library/Fonts/CodexHUDv4.ttf").is_file(),
     }
 }
 struct Frame {
@@ -31,8 +32,15 @@ struct Frame {
 impl Frame {
     fn rows(&self, action: &str, awake: bool) -> Vec<String> {
         let mut rows = vec![];
-        let mut line = |icon: char, text: &str, tint: u8| {
-            let row = if self.width > 13 {
+        let with_icon = self.width > 13;
+        let available = self.width.saturating_sub(if with_icon { 4 } else { 1 });
+        let mut line = |icon: char, text: &str, short: &str, tint: u8| {
+            let text = if text.width() > available {
+                short
+            } else {
+                text
+            };
+            let row = if with_icon {
                 format!("{icon}  {text}")
             } else {
                 text.to_owned()
@@ -56,17 +64,17 @@ impl Frame {
             } else {
                 '☾'
             };
-            line(moon, "no-sleep active", 32);
+            line(moon, "no-sleep active", "no-sleep", 32);
         }
         if action.starts_with("switching") {
-            line('✦', action, 36);
+            line('✦', action, "switching", 36);
         } else if !action.is_empty() {
             let clock = if self.icons {
                 char::from_u32(0xe910 + self.tick % 288).unwrap()
             } else {
                 ['◷', '◶', '◵', '◴'][self.tick as usize % 4]
             };
-            line(clock, action, 33);
+            line(clock, action, "checking", 33);
         }
         rows
     }
@@ -131,16 +139,15 @@ impl Status {
             icons: self.icons,
         };
         let rows = frame.rows(action, self.awake);
-        if rows.is_empty() {
-            self.close();
-            return;
-        }
+        // A one-column pane has no room for text. Keep the same temporary
+        // screen and action until the pane has space again.
         let snapshot = (width, height, rows);
         if self.previous.as_ref() == Some(&snapshot) {
             return;
         }
         if self.inline {
-            err(&format!("\r\x1b[2K{}", snapshot.2[0]));
+            let row = snapshot.2.first().map_or("", String::as_str);
+            err(&format!("\r\x1b[2K{row}"));
         } else {
             let enter = if self.visible() { "" } else { ENTER };
             let lines = snapshot.2.join("\x1b[K\x1b[2;1H");
@@ -162,6 +169,19 @@ impl Status {
             self.checking()
         }
     }
+    // Kitty may truncate a static row when a split shrinks. Recompute the
+    // frame even during a hold. Unchanged rows cost no terminal writes.
+    fn hold_until(&mut self, end: Instant) -> Result<()> {
+        let action = self.action.clone();
+        loop {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining <= TICK {
+                return pause(remaining);
+            }
+            pause(TICK)?;
+            self.show(&action);
+        }
+    }
     pub fn before_client(&mut self) -> Result<()> {
         let mut end = Instant::now();
         if self.action.starts_with("switching") {
@@ -170,7 +190,7 @@ impl Status {
         if let Some(start) = self.awake_since {
             end = end.max(start + Duration::from_millis(250));
         }
-        pause(end.saturating_duration_since(Instant::now()))?;
+        self.hold_until(end)?;
         self.close();
         Ok(())
     }
@@ -182,7 +202,7 @@ impl Drop for Status {
 }
 
 pub fn demo() -> Result<i32> {
-    let mut hud = Status::new(true, false);
+    let hud = Status::new(true, false);
     if !hud.enabled {
         let f = Frame {
             width: 80,
@@ -194,13 +214,30 @@ pub fn demo() -> Result<i32> {
         println!("{}", f.rows(CHECKING, true).join("\n"));
         return Ok(0);
     }
+    // Only use a temporary title where we can save and restore the old one.
+    let preview_title = kitty() && env::var_os("TMUX").is_none() && env::var_os("STY").is_none();
+    if preview_title {
+        err("\x1b[22;0t");
+    }
+    let result = play_demo(hud, preview_title);
+    if preview_title {
+        err("\x1b[23;0t");
+    }
+    result
+}
+
+fn play_demo(mut hud: Status, preview_title: bool) -> Result<i32> {
     hud.awake = true;
-    for _ in 0..20 {
-        hud.checking();
-        pause(TICK)?;
+    if preview_title {
+        title("codex · 2 · web");
+    }
+    hud.checking();
+    hud.hold_until(Instant::now() + Duration::from_millis(2500))?;
+    if preview_title {
+        title("codex · 3 · web");
     }
     hud.switching("2", "3");
-    pause(Duration::from_millis(1500))?;
+    hud.hold_until(Instant::now() + Duration::from_millis(1500))?;
     Ok(0)
 }
 
@@ -208,7 +245,6 @@ pub fn demo() -> Result<i32> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use unicode_width::UnicodeWidthStr;
     #[test]
     fn never_wraps_even_in_split_panes() {
         for width in 1..85 {
