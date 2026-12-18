@@ -54,10 +54,81 @@ fn admin_commands_do_not_need_probes() {
     assert!(l.activity("probes").is_empty());
 }
 #[test]
+fn account_listing_uses_ls_in_help_and_errors() {
+    let l = Lab::new();
+    let help = l.run(&["acc", "help"], 0);
+    assert!(help.contains("codex acc ls"));
+    assert!(!help.contains("codex acc list"));
+    assert!(
+        l.run(&["acc", "list"], 2)
+            .contains("Unknown account command")
+    );
+    let usage = "usage: codex acc ls [-h]";
+    assert!(l.run(&["acc", "ls", "--help"], 0).starts_with(usage));
+    assert_eq!(l.run(&["acc", "ls", "--bad"], 2).trim(), usage);
+    assert!(l.run(&["99"], 2).contains("Run codex acc ls."));
+    assert!(l.activity("probes").is_empty());
+}
+
+#[test]
+fn profile_help_never_changes_accounts_or_starts_codex() {
+    let l = Lab::new();
+    for (action, name) in [("add", "work"), ("login", "2"), ("rm", "2")] {
+        for flag in ["--help", "-h"] {
+            for args in [&["acc", action, name, flag][..], &["acc", action, flag]] {
+                assert!(l.run(args, 0).contains(&format!("codex acc {action}")));
+            }
+        }
+    }
+    assert!(!l.base.join("work").exists() && l.profile(2).exists());
+    assert!(!l.base.join(".relay-cache").exists());
+    assert!(l.activity("launches").is_empty());
+    assert!(l.activity("probes").is_empty());
+    assert!(l.activity("browser").is_empty());
+}
+
+#[test]
+fn a_login_status_check_does_not_restart_the_daemon() {
+    let l = Lab::new();
+    l.run(&["acc", "login", "2", "status"], 0);
+    assert_eq!(l.activity("launches"), ["2"]);
+    assert_eq!(&l.argv("2")[1..], ["login", "status"]);
+    assert!(!l.base.join(".relay-cache").exists());
+}
+
+#[test]
+fn add_requires_an_explicit_sign_in_method_for_native_login() {
+    let l = Lab::new();
+    for option in ["--", "status", "--unexpected"] {
+        l.run(&["acc", "add", "work", option], 2);
+        assert!(!l.base.join("work").exists());
+    }
+    assert!(l.activity("launches").is_empty());
+    assert!(l.activity("browser").is_empty());
+}
+
+#[test]
+fn a_closed_output_pipe_exits_cleanly() {
+    let l = Lab::new();
+    for args in [
+        &["acc", "help"][..],
+        &["acc", "ls"],
+        &["nosleep", "status"],
+        &["--demo"],
+        &["--relay-version"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = l.cmd(args).stdout(writer).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty());
+    }
+}
+#[test]
 fn numeric_names_and_reserved_words() {
     let l = Lab::new();
     fs::create_dir(l.base.join("01")).unwrap();
-    assert_eq!(l.run(&["acc", "list"], 0).lines().count(), 4);
+    assert_eq!(l.run(&["acc", "ls"], 0).lines().count(), 4);
     for name in ["01", "00", "0", "99", "free"] {
         l.run(&[name, "web"], 2);
     }
@@ -125,7 +196,7 @@ fn pipe_has_no_email_color_or_error_details() {
     let l = Lab::new();
     l.status(["ok", "error", "weekly"]);
     l.lock("2", json!({"session_id":SID2}));
-    let text = run(l.cmd(&["acc", "list"]).env("CODEX_THREAD_ID", SID2), 0);
+    let text = run(l.cmd(&["acc", "ls"]).env("CODEX_THREAD_ID", SID2), 0);
     assert_eq!(text.lines().count(), 4);
     for expected in ["*2", "BUSY", "web", "READY", "WEEK LIMIT"] {
         assert!(text.contains(expected), "{text}");
@@ -160,7 +231,7 @@ fn busy_or_unverified_profiles_cannot_start() {
         ["missing", "error", "five"],
     ] {
         l.status(cases);
-        assert!(l.run(&[], 1).contains("codex acc list"));
+        assert!(l.run(&[], 1).contains("codex acc ls"));
     }
     assert!(l.activity("launches").is_empty());
     assert_eq!(l.count(), 0);
@@ -178,7 +249,7 @@ fn transient_failure_gets_one_retry_when_all_other_checks_fail() {
 #[test]
 fn cache_contains_no_identity_and_is_only_a_hint() {
     let l = Lab::new();
-    l.run(&["acc", "list"], 0);
+    l.run(&["acc", "ls"], 0);
     let path = l.base.join(".relay-cache/profiles.json");
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(
@@ -205,7 +276,7 @@ fn cache_contains_no_identity_and_is_only_a_hint() {
 #[test]
 fn replacing_a_profile_invalidates_the_cache() {
     let l = Lab::new();
-    l.run(&["acc", "list"], 0);
+    l.run(&["acc", "ls"], 0);
     fs::rename(l.profile(2), l.base.join(".older")).unwrap();
     fs::create_dir(l.profile(2)).unwrap();
     l.put("probes", "");
@@ -216,7 +287,7 @@ fn replacing_a_profile_invalidates_the_cache() {
 fn queue_reserves_only_the_pinned_slot() {
     let l = Lab::new();
     l.lock("", json!({"pinned_account":"2","queued_at":1}));
-    let rows = l.run(&["acc", "list"], 0);
+    let rows = l.run(&["acc", "ls"], 0);
     assert!(rows.contains("RESERVED"));
     l.run(&["2"], 1);
     l.run(&["1"], 0);
@@ -233,7 +304,7 @@ fn malformed_and_stale_locks_are_ignored() {
     ] {
         fs::write(l.locks.join(format!("{name}.json")), data).unwrap();
     }
-    assert!(!l.run(&["acc", "list"], 0).contains("BUSY"));
+    assert!(!l.run(&["acc", "ls"], 0).contains("BUSY"));
     assert_eq!(l.count(), 4);
     l.run(&[], 0);
     assert!(!l.locks.join("2147483647.json").exists());
@@ -253,7 +324,7 @@ fn three_launchers_choose_distinct_profiles() {
         .map(|_| l.cmd(&[]).env("HOLD", "yes").spawn().unwrap())
         .collect();
     wait_for(|| l.activity("launches").len() == 3);
-    assert_eq!(l.run(&["acc", "list"], 0).matches("BUSY").count(), 3);
+    assert_eq!(l.run(&["acc", "ls"], 0).matches("BUSY").count(), 3);
     l.run(&[], 1);
     l.put("release", "");
     for job in jobs {
@@ -267,7 +338,7 @@ fn three_launchers_choose_distinct_profiles() {
 #[test]
 fn login_clears_an_inherited_profile_and_invalidates_cache() {
     let l = Lab::new();
-    l.run(&["acc", "list"], 0);
+    l.run(&["acc", "ls"], 0);
     run(
         l.cmd(&["acc", "login", "1"])
             .env("CODEX_HOME", l.profile(3))
@@ -293,7 +364,14 @@ fn incomplete_signup_can_be_retried() {
     let l = Lab::new();
     l.settings(json!({"share_config":true}));
     l.put(".codex/config.toml", "settings");
-    assert!(run(l.cmd(&["acc", "add", "work"]).env("CLIENT_EXIT", "7"), 7).contains("retry"));
+    assert!(
+        run(
+            l.cmd(&["acc", "add", "work", "--device-auth"])
+                .env("CLIENT_EXIT", "7"),
+            7
+        )
+        .contains("retry")
+    );
     assert!(!l.base.join("work").exists());
     assert_eq!(fs::read_dir(l.base.join(".archive")).unwrap().count(), 1);
     l.run(&["acc", "add", "work"], 0);
@@ -302,6 +380,67 @@ fn incomplete_signup_can_be_retried() {
         l.profile(1).join("config.toml")
     );
     assert_eq!(l.count(), 0);
+}
+#[test]
+fn add_opens_one_incognito_window_for_the_new_profile() {
+    let l = Lab::new();
+    let out = l.run(&["acc", "add", "4"], 0);
+    assert!(out.contains("Signed in to account 4"));
+    assert!(!out.contains("state=fixture"));
+    assert_eq!(l.activity("signins"), ["4"]);
+    assert!(l.profile(4).is_dir());
+    assert!(l.activity("launches").is_empty());
+    assert_eq!(
+        l.activity("browser"),
+        [
+            "-n",
+            "-b",
+            "com.google.Chrome",
+            "--args",
+            "--incognito",
+            "--new-window",
+            "https://auth.openai.com/oauth/authorize?state=fixture&param=x%2By"
+        ]
+    );
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn failed_sign_in_does_not_launch_a_regular_browser_or_keep_a_profile() {
+    for (key, value, attempts) in [
+        ("LOGIN_MODE", "refused", 0),
+        ("LOGIN_MODE", "bad-url", 0),
+        ("LOGIN_MODE", "failed", 1),
+        ("OPEN_EXIT", "1", 1),
+    ] {
+        let l = Lab::new();
+        let out = run(l.cmd(&["acc", "add", "work"]).env(key, value), 1);
+        assert!(!out.contains("private details") && !out.contains("https://"));
+        let args = l.activity("browser");
+        assert_eq!(args.len(), 7 * attempts);
+        assert_eq!(
+            args.iter().filter(|s| *s == "--incognito").count(),
+            attempts
+        );
+        assert!(l.activity("launches").is_empty());
+        assert!(!l.base.join("work").exists());
+        assert_eq!(l.count(), 0);
+    }
+}
+#[test]
+fn explicit_login_methods_and_existing_profiles_use_the_native_cli() {
+    let l = Lab::new();
+    for (name, flag) in [
+        ("work", "--device-auth"),
+        ("test", "--with-api-key"),
+        ("dev", "--with-access-token"),
+    ] {
+        l.run(&["acc", "add", name, flag], 0);
+        assert_eq!(&l.argv(name)[1..], ["login", flag]);
+    }
+    run(l.cmd(&["acc", "login", "2"]).env("CLIENT_EXIT", "7"), 7);
+    assert_eq!(&l.argv("2")[1..], ["login"]);
+    assert!(l.activity("signins").is_empty());
+    assert!(l.activity("browser").is_empty());
 }
 #[test]
 fn keep_profile_specific_configuration() {
@@ -359,6 +498,19 @@ fn archive_does_not_follow_links() {
     l.run(&["acc", "rm", "-f", "linked"], 2);
     assert!(l.base.join("linked").is_symlink() && l.web.is_dir());
 }
+
+#[test]
+fn profile_case_cannot_hide_an_active_window() {
+    let l = Lab::new();
+    let dir = l.base.join("Work");
+    fs::create_dir(&dir).unwrap();
+    l.lock("Work", json!({}));
+    for action in [&["login", "work"][..], &["rm", "-f", "work"]] {
+        l.run(&[&["acc"][..], action].concat(), 2);
+        assert!(dir.is_dir());
+    }
+    assert!(l.activity("launches").is_empty());
+}
 #[test]
 fn busy_and_expired_waiters() {
     let l = Lab::new();
@@ -368,4 +520,37 @@ fn busy_and_expired_waiters() {
     );
     l.run(&[], 0);
     assert_eq!(l.activity("launches"), ["1"]);
+}
+
+#[test]
+fn archive_stops_the_selected_daemon_only_after_confirming_idle() {
+    let l = Lab::new();
+    let daemon = l.profile(2).join("app-server-daemon");
+    fs::create_dir(&daemon).unwrap();
+    let lock = l.lock("2", json!({}));
+    l.run(&["acc", "rm", "--force", "2"], 2);
+    fs::remove_file(lock).unwrap();
+    l.run(&["acc", "rm", "2"], 0);
+    assert!(l.activity("launches").is_empty());
+    let args = &["acc", "rm", "-f", "2"];
+    assert!(run(l.cmd(args).env("DAEMON_EXIT", "1"), 1).contains("Profile kept"));
+    assert!(daemon.exists() && !l.base.join(".archive").exists());
+    fs::write(
+        daemon.join("daemon-updater.pid"),
+        json!({"pid":std::process::id(),"processStartTime":"stale"}).to_string(),
+    )
+    .unwrap();
+    run(l.cmd(args).env("CODEX_HOME", l.profile(3)), 0);
+    assert!(!l.profile(2).exists() && l.profile(3).exists());
+    assert_eq!(l.activity("launches"), ["2", "2"]);
+    assert_eq!(&l.argv("2")[1..], ["app-server", "daemon", "stop"]);
+}
+
+#[test]
+fn archive_rejects_redirected_daemon_directory() {
+    let l = Lab::new();
+    symlink(l.profile(3), l.profile(2).join("app-server-daemon")).unwrap();
+    assert!(l.run(&["acc", "rm", "-f", "2"], 1).contains("Profile kept"));
+    assert!(l.profile(2).exists() && l.profile(3).exists());
+    assert!(l.activity("launches").is_empty());
 }

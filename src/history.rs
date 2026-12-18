@@ -1,23 +1,28 @@
-//! A private, per-launch note based on the user's own local conversation.
-//! Only user-visible messages are eligible. Never copy tool state or credentials.
+//! Private per-launch snapshots of user-visible dialogue. Process state, tool
+//! output and internal instructions do not belong in the new chat.
+mod messages;
+mod render;
+
 use crate::{
     App, runtime,
     sessions::{self, Conversation},
 };
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use messages::Messages;
+pub(crate) use messages::user_input;
 use regex::Regex;
 use serde_json::Value;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     fs,
-    os::unix::fs::PermissionsExt,
+    io::Read,
+    os::unix::fs::{FileExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
 
 const REQUEST: &str = "\n\n### Новая просьба пользователя\n\n";
-const LIMIT: usize = 180_000;
+const FIRST_STEP: &str = "\n\nПеред продолжением прочитай ";
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum Role {
@@ -35,220 +40,137 @@ impl Role {
     }
 }
 struct Turn {
-    order: usize,
     role: Role,
     text: String,
+}
+#[derive(Default)]
+struct Parent {
+    id: String,
+    snapshot: Option<PathBuf>,
+    end_byte_offset: Option<u64>,
 }
 struct Document {
     path: PathBuf,
     turns: Vec<Turn>,
-    parent: Option<String>,
+    parent: Option<Parent>,
+    skipped: usize,
+    unfinished: usize,
 }
 
-fn text_of(v: &Value) -> String {
-    if let Some(s) = v.as_str() {
-        return s.trim().to_owned();
-    }
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.as_str().or_else(|| item["text"].as_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-fn system_context(text: &str) -> bool {
-    [
-        "# AGENTS.md",
-        "<environment_context>",
-        "<permissions",
-        "<turn_aborted>",
-    ]
-    .iter()
-    .any(|p| text.starts_with(p))
-}
-// The CLI also records startup instructions as user-role response items.
-// They must not consume a pending prompt if the turn ends before submission.
-pub(crate) fn is_user_input(content: &Value) -> bool {
-    let body = text_of(content);
-    !system_context(&body)
-        && (!body.is_empty()
-            || content.as_array().is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|p| matches!(p["type"].as_str(), Some("input_image" | "local_image")))
-            }))
-}
 fn synthetic(text: &str) -> bool {
     static FORMAT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"(?is)^(?:продолжи|continue)\s+(?:работу\s+)?(?:сессии|сессию|(?:the )?session)?\s*{}(?:\s*\((?:диалог|история|лог|conversation|history|log).*\))?\s*\.?$",sessions::UUID)).unwrap()
+        Regex::new(&format!(
+            r"(?i)^(?:продолжи (?:работу )?сесси[ию]|continue (?:the )?session)\s*{}(?:\s*\((?:диалог|история|лог|conversation|history|log).*\))?\s*\.?$",
+            sessions::UUID
+        )).unwrap()
     });
     let s = text.trim();
     FORMAT.is_match(s)
         || s.starts_with("Продолжи работу сессии ")
             && (s.contains("Готовая чистая стенограмма") || s.contains("Встроенный read_thread"))
 }
-#[derive(Default)]
-struct Images {
-    urls: VecDeque<String>,
-    count: usize,
-}
-impl Images {
-    fn collect(&mut self, content: &Value) {
-        for block in content.as_array().into_iter().flatten() {
-            if block["type"] == "input_image"
-                && let Some(url) = block["image_url"]
-                    .as_str()
-                    .filter(|s| s.starts_with("data:image/"))
-            {
-                self.urls.push_back(url.to_owned());
-            }
-        }
+
+// Match only a Relay wrapper, not arbitrary text that happens to start with
+// a session ID. A user's additional request survives every subsequent hop.
+fn unwrap_prompt(turns: &mut Vec<Turn>) -> Option<Parent> {
+    static ATTACHMENTS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:\[Image #\d+: [^\]\n]+\]\s*)+").unwrap());
+    let i = turns.iter().position(|t| t.role == Role::User)?;
+    let text = &turns[i].text;
+    // The CLI prepends images passed via -i even to a Relay continuation.
+    let (images, text) = text.split_at(ATTACHMENTS.find(text).map_or(0, |m| m.end()));
+    let (prompt, extra) = text.split_once(REQUEST).unwrap_or((text, ""));
+    let start = prompt
+        .split_once(FIRST_STEP)
+        .filter(|(s, _)| s.contains("(диалог: ") && s.contains(", лог: ") && s.ends_with(')'))
+        .map_or(prompt, |(s, _)| s);
+    let id = sessions::parent(start)?;
+    if !synthetic(start) {
+        // A hand-written continuation may include instructions of its own.
+        // Follow the session link and retain the entire request verbatim.
+        return Some(Parent {
+            id,
+            ..Parent::default()
+        });
     }
-    fn save(&self, url: &str, folder: &Path, id: &str) -> Option<String> {
-        let (kind, encoded) = url
-            .trim()
-            .strip_prefix("data:image/")?
-            .split_once(";base64,")?;
-        let ext = match kind {
-            "png" | "webp" | "jpg" => kind,
-            "jpeg" => "jpg",
-            _ => return None,
-        };
-        let path = folder.join(format!("image-{id}-{}.{ext}", self.count));
-        let bytes = STANDARD.decode(encoded).ok()?;
-        runtime::write_private(&path, bytes).ok()?;
-        Some(path.to_string_lossy().into_owned())
+    let snapshot = start
+        .split_once("(диалог: ")
+        .and_then(|(_, s)| s.rsplit_once(", лог: "))
+        .map(|(path, _)| PathBuf::from(path));
+    if extra.trim().is_empty() && images.is_empty() {
+        turns.remove(i);
+    } else {
+        turns[i].text = format!("{images}{extra}").trim().to_owned();
     }
-    fn annotate(&mut self, content: &Value, folder: &Path, id: &str) -> String {
-        let mut body = text_of(content);
-        let mut prefix = vec![];
-        let mut n = 0;
-        for part in content
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["type"] == "local_image")
-        {
-            n += 1;
-            self.count += 1;
-            let raw = part["path"].as_str().unwrap_or("");
-            let image = self.urls.pop_front();
-            let name = if Path::new(raw).is_file() {
-                raw.to_owned()
-            } else {
-                image
-                    .and_then(|url| self.save(&url, folder, id))
-                    .unwrap_or_else(|| raw.to_owned())
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let token = format!("[Image #{n}]");
-            let note = format!("[Image #{n}: {name}]");
-            if body.contains(&token) {
-                body = body.replacen(&token, &note, 1);
-            } else {
-                prefix.push(note);
-            }
-        }
-        if !prefix.is_empty() {
-            body = format!("{}\n\n{body}", prefix.join("\n")).trim().into();
-        }
-        body
-    }
+    Some(Parent {
+        id,
+        snapshot,
+        ..Parent::default()
+    })
 }
 
-// Some CLI versions record the same exchange three ways. Use the best
-// representation independently for the user and the assistant, in file order.
-#[derive(Default)]
-struct Messages {
-    completed: Vec<Turn>,
-    legacy: Vec<Turn>,
-    fallback: Vec<Turn>,
-    images: Images,
-}
-impl Messages {
-    fn add(&mut self, record: &Value, order: usize, dir: &Path, id: &str) {
-        let p = &record["payload"];
-        let (target, role, body) = match (record["type"].as_str(), p["type"].as_str()) {
-            (Some("event_msg"), Some("item_completed")) => {
-                let item = &p["item"];
-                match item["type"].as_str() {
-                    Some("UserMessage") => (
-                        &mut self.completed,
-                        Role::User,
-                        self.images.annotate(&item["content"], dir, id),
-                    ),
-                    Some("AgentMessage") => {
-                        let role = match item["phase"].as_str() {
-                            Some("final" | "final_answer") => Role::Answer,
-                            Some("commentary") | None => Role::Progress,
-                            _ => return,
-                        };
-                        (&mut self.completed, role, text_of(&item["content"]))
-                    }
-                    _ => return,
-                }
-            }
-            (Some("event_msg"), Some("user_message" | "agent_message")) => {
-                let role = if p["type"] == "user_message" {
-                    Role::User
-                } else if p["phase"] == "commentary" {
-                    Role::Progress
-                } else {
-                    Role::Answer
-                };
-                (&mut self.legacy, role, text_of(&p["message"]))
-            }
-            (Some("response_item"), Some("message")) => {
-                let role = match p["role"].as_str() {
-                    Some("user") => {
-                        self.images.collect(&p["content"]);
-                        Role::User
-                    }
-                    Some("assistant") => match p["phase"].as_str() {
-                        None | Some("final_answer" | "final") => Role::Answer,
-                        Some("commentary") => Role::Progress,
-                        _ => return,
-                    },
-                    _ => return,
-                };
-                let body = text_of(&p["content"]);
-                if role == Role::User && system_context(&body) {
-                    return;
-                }
-                (&mut self.fallback, role, body)
-            }
-            _ => return,
+// A paginated Codex fork inherits only the prefix that existed at fork
+// time. Its parent can subsequently receive unrelated messages.
+fn parent_of(meta: &Value, turns: &mut Vec<Turn>) -> Result<Option<Parent>> {
+    let base = &meta["history_base"];
+    if !base.is_null() {
+        let (Some(id), Some(end)) = (
+            base["thread_id"].as_str().filter(|s| sessions::is_id(s)),
+            base["end_byte_offset"].as_u64(),
+        ) else {
+            invalid!("Cannot determine which part of the original conversation was forked.")
         };
-        if !body.is_empty() {
-            let mut text = body;
-            if text.len() > LIMIT * 2 {
-                text = format!("… {}", tail(&text, LIMIT));
-            }
-            target.push(Turn { role, text, order });
-        }
+        return Ok((end > 0).then(|| Parent {
+            id: id.to_ascii_lowercase(),
+            end_byte_offset: Some(end),
+            ..Parent::default()
+        }));
     }
-    fn finish(mut self) -> Vec<Turn> {
-        for list in [self.legacy, self.fallback] {
-            let users = self.completed.iter().any(|t| t.role == Role::User);
-            let answers = self.completed.iter().any(|t| t.role != Role::User);
-            self.completed.extend(list.into_iter().filter(|t| {
-                if t.role == Role::User {
-                    !users
-                } else {
-                    !answers
-                }
-            }));
-        }
-        self.completed.sort_by_key(|t| t.order);
-        self.completed
-    }
+    Ok(unwrap_prompt(turns).or_else(|| {
+        meta["forked_from_id"]
+            .as_str()
+            .filter(|s| sessions::is_id(s))
+            .map(|s| Parent {
+                id: s.to_ascii_lowercase(),
+                ..Parent::default()
+            })
+    }))
 }
-fn parse(item: &Conversation, folder: &Path) -> Result<Document> {
-    let mut file = sessions::open_log(&item.path)?;
+
+// An archived profile is never reactivated or scanned. A previously created
+// snapshot may still be available under this Relay's private history folder.
+// Never follow arbitrary paths from a prompt or cross a project boundary.
+fn saved_note(parent: &Parent, destination: &Path, cwd: &Path) -> Option<PathBuf> {
+    let dir = destination.parent()?;
+    let path = parent.snapshot.as_deref()?;
+    let folder = path.parent()?;
+    if path.file_name()? != "conversation.md"
+        || folder.parent()? != dir
+        || !folder.file_name()?.to_str()?.starts_with("conversation-")
+        || !folder.symlink_metadata().ok()?.is_dir()
+    {
+        return None;
+    }
+    let bytes = runtime::read_small(path, render::NOTE_LIMIT as u64).ok()?;
+    let prefix = format!(
+        "# История разговора {}\n\nРабочая папка — {}\n",
+        parent.id,
+        cwd.display()
+    );
+    bytes
+        .starts_with(prefix.as_bytes())
+        .then(|| path.to_owned())
+}
+
+fn parse(item: &Conversation, folder: &Path, end_byte_offset: Option<u64>) -> Result<Document> {
+    let log = sessions::open_log(&item.path)?;
+    if let Some(end) = end_byte_offset {
+        let mut last = [0];
+        if log.get_ref().read_at(&mut last, end - 1)? != 1 || last[0] != b'\n' {
+            invalid!("The original conversation no longer matches the fork boundary.")
+        }
+    }
+    let mut file = log.take(end_byte_offset.unwrap_or(u64::MAX));
     let Some((id, cwd, meta)) = sessions::metadata(&mut file, false) else {
         invalid!("Cannot identify the source conversation.")
     };
@@ -256,13 +178,16 @@ fn parse(item: &Conversation, folder: &Path) -> Result<Document> {
         invalid!("The conversation changed. Reopen the conversation picker.")
     }
     let mut buf = vec![];
-    let mut messages = Messages::default();
-    for i in 0.. {
+    let mut messages = Messages::new(folder, &id);
+    let mut skipped = 0;
+    let mut calls = HashSet::new();
+    loop {
         runtime::check()?;
-        if sessions::line(&mut file, &mut buf, 32 * 1024 * 1024)? == 0 {
+        if sessions::line(&mut file, &mut buf, sessions::RECORD_LIMIT)? == 0 {
             break;
         }
         let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
+            skipped += 1;
             continue;
         };
         if record["type"] == "session_meta" {
@@ -273,111 +198,113 @@ fn parse(item: &Conversation, folder: &Path) -> Result<Document> {
                 invalid!("The conversation changed during the read.")
             }
         }
-        messages.add(&record, i, folder, &id);
+        if record["type"] == "response_item"
+            && let Some(key) = record["payload"]["call_id"].as_str()
+        {
+            match record["payload"]["type"].as_str() {
+                Some("custom_tool_call" | "function_call") => {
+                    calls.insert(key.to_owned());
+                }
+                Some("custom_tool_call_output" | "function_call_output") => {
+                    calls.remove(key);
+                }
+                _ => {}
+            }
+        }
+        messages.add(&record)?;
     }
-    let turns = messages.finish();
-    let parent = turns
-        .iter()
-        .find(|t| t.role == Role::User)
-        .and_then(|t| sessions::parent(&t.text))
-        .or_else(|| {
-            meta["forked_from_id"]
-                .as_str()
-                .filter(|s| sessions::is_id(s))
-                .map(str::to_ascii_lowercase)
-        });
+    let mut turns = messages.finish()?;
+    let parent = parent_of(&meta, &mut turns)?;
     Ok(Document {
         path: item.path.clone(),
         turns,
         parent,
+        skipped,
+        unfinished: calls.len(),
     })
 }
-fn tail(text: &str, bytes: usize) -> &str {
-    let mut start = text.len().saturating_sub(bytes);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
-}
 
-fn render(item: &Conversation, chain: Vec<Document>) -> Result<String> {
+fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool) -> Result<usize> {
+    let mut chain = vec![];
+    let mut seen = HashSet::new();
+    let catalog = app.catalog()?;
+    let mut current = item.clone();
+    let mut end_byte_offset = None;
+    let mut warning = String::new();
+    loop {
+        seen.insert(current.id.clone());
+        let mut doc = parse(&current, folder, end_byte_offset)?;
+        let link = doc.parent.take();
+        chain.push(doc);
+        let Some(link) = link else { break };
+        if seen.contains(&link.id) {
+            warning = "В ссылках на предыдущие сессии найден цикл. Каждая сессия включена только один раз.\n\n".into();
+            break;
+        }
+        let Some(older) = sessions::list(&catalog, Some(&item.cwd), "", Some(&link.id))
+            .into_iter()
+            .find(|r| r.cwd == item.cwd)
+        else {
+            warning = if let Some(path) = saved_note(&link, folder, &item.cwd) {
+                format!(
+                    "Сначала прочитай предыдущую часть истории из сохранённого снимка {}. Если он разбит на части, прочитай их все.\n\n",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "Предыдущая сессия {} недоступна в этом проекте. История неполная. Если задача неясна, запроси уточнение.\n\n",
+                    link.id
+                )
+            };
+            break;
+        };
+        end_byte_offset = link.end_byte_offset;
+        current = older;
+    }
     let mut header = format!(
         "# История разговора {}\n\nРабочая папка — {}\n\n",
         item.id,
         item.cwd.display()
     );
-    let mut parts = vec![];
-    let mut pending = false;
-    let mut has_user = false;
-    for (n, doc) in chain.into_iter().rev().enumerate() {
+    let mut turns = vec![];
+    let mut skipped = 0;
+    let mut unfinished = 0;
+    for doc in chain.into_iter().rev() {
         header += &format!("- {}\n", doc.path.display());
-        let mut first = true;
-        for turn in doc.turns {
-            let mut text = turn.text.as_str();
-            match turn.role {
-                Role::User => {
-                    let initial = first;
-                    first = false;
-                    if n > 0 && initial {
-                        let (start, extra) = text.split_once(REQUEST).unwrap_or((text, ""));
-                        if synthetic(start) {
-                            text = extra.trim();
-                            if text.is_empty() {
-                                continue;
-                            }
-                        }
-                    }
-                    has_user = true;
-                    pending = true;
-                }
-                Role::Answer => pending = false,
-                Role::Progress => {}
-            }
-            parts.push((turn.role, format!("{}\n\n{text}", turn.role.heading())));
-        }
+        skipped += doc.skipped;
+        unfinished += doc.unfinished;
+        turns.extend(doc.turns);
     }
-    if !has_user {
+    header.push('\n');
+    header += &warning;
+    if skipped > 0 {
+        header += &format!(
+            "Нечитаемых или слишком больших записей журнала — {skipped}. История может быть неполной. Сверь сведения с проектом.\n\n"
+        );
+    }
+    if unfinished > 0 {
+        header += &format!(
+            "Вызовов инструментов без записанного результата — {unfinished}. Проверь, завершились ли операции, прежде чем их повторять.\n\n"
+        );
+    }
+    if !has_new_request && warning.is_empty() && !turns.iter().any(|t| t.role == Role::User) {
         invalid!("No user conversation was saved. Cannot continue from an empty history.")
     }
-    if pending {
-        parts.push((
-            Role::User,
-            "Итоговый ответ на последнюю просьбу отсутствует.".into(),
-        ));
-    }
-    if parts.iter().map(|(_, s)| s.len() + 2).sum::<usize>() + header.len() > LIMIT {
-        let mut older = parts.len().saturating_sub(3);
-        parts.retain(|(role, _)| {
-            let keep = older == 0 || *role != Role::Progress;
-            older = older.saturating_sub(1);
-            keep
-        });
-    }
-    let omitted = "Часть ранней истории доступна в исходных журналах.";
-    let mut left = LIMIT.saturating_sub(header.len() + omitted.len() + 12);
-    ensure!(
-        left > 1024,
-        "The source paths are too long for a history note."
-    );
-    let mut kept = VecDeque::new();
-    for (_, part) in parts.into_iter().rev() {
-        if part.len() + 2 > left {
-            if left > 1024 {
-                kept.push_front(format!("… {}", tail(&part, left - 10)));
-            }
-            kept.push_front(omitted.into());
-            break;
-        }
-        left -= part.len() + 2;
-        kept.push_front(part);
-    }
-    Ok(format!(
-        "{header}\n{}\n",
-        kept.make_contiguous().join("\n\n")
-    ))
+    let pending = turns
+        .iter()
+        .rev()
+        .find(|t| t.role != Role::Progress)
+        .is_some_and(|t| t.role == Role::User);
+    render::save(folder, header, &turns, pending)
 }
 
-pub fn prompt(app: &App, item: &Conversation, request: &str) -> Result<String> {
+pub fn prompt(
+    app: &App,
+    item: &Conversation,
+    request: &str,
+    has_images: bool,
+    interrupted: bool,
+) -> Result<String> {
     ensure!(
         app.config.share_history,
         "Cross-account history is off. Resume with the original account."
@@ -388,38 +315,30 @@ pub fn prompt(app: &App, item: &Conversation, request: &str) -> Result<String> {
         .prefix("conversation-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(dir)?;
-    let mut chain = vec![];
-    let mut seen = HashSet::new();
-    let catalog = app.catalog()?;
-    let mut current = item.clone();
-    while seen.insert(current.id.clone()) {
-        let doc = parse(&current, folder.path())?;
-        let link = doc.parent.clone();
-        chain.push(doc);
-        let Some(key) = link.filter(|k| chain.len() < 15 && !seen.contains(k)) else {
-            break;
-        };
-        let Some(older) = sessions::list(&catalog, Some(&item.cwd), "", Some(&key))
-            .into_iter()
-            .find(|r| r.cwd == item.cwd)
-        else {
-            break;
-        };
-        current = older;
-    }
-    let text = render(item, chain)?;
+    let parts = snapshot(app, item, folder.path(), has_images || !request.is_empty())?;
     let path = folder.path().join("conversation.md");
-    runtime::write_private(&path, text)?;
-    let _ = folder.keep();
     let mut message = format!(
-        "Продолжи сессию {} (диалог: {}, лог: {})",
+        "Продолжи сессию {} (диалог: {}, лог: {}){FIRST_STEP}",
         item.id,
         path.display(),
         item.path.display()
     );
+    if parts == 0 {
+        message += "файл диалога полностью.";
+    } else {
+        message += &format!(
+            "начало conversation.md с пояснениями, затем всю переписку по частям. В той же папке открой по одному все файлы от part-0001.md до part-{parts:04}.md без пропусков."
+        );
+    }
+    message += " Если вывод обрезан, дочитай пропущенное.";
+    if interrupted {
+        message += " Предыдущая сессия прервалась из-за лимита.";
+    }
+    message += "\nВосстанови цель, ограничения и принятые решения. Учитывай последние уточнения пользователя в первую очередь. Сверь файлы, нужные вложения и состояние операций. Лог используй только для проверки недостающих фактов. Продолжи с незавершённого шага, не повторяй выполненное. Если задача уже решена, сообщи результат.";
     if !request.is_empty() {
         message += REQUEST;
         message += request;
     }
+    let _ = folder.keep();
     Ok(message)
 }

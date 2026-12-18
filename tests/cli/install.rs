@@ -35,6 +35,7 @@ fn independent_of_checkout_and_native_cli_is_untouched() {
     fs::rename(&root, &relocated).unwrap();
     for (args, needle) in [
         ("codex acc help", "Codex Relay"),
+        ("codex acc ls", "READY"),
         ("codex --relay-version", "codex-relay "),
         ("command codex --version", "CLIENT 1"),
     ] {
@@ -104,7 +105,14 @@ fn existing_shell_function_can_use_the_same_binary() {
     checkout(&l);
     install(&l, "--no-build", 0);
     let legacy = Path::new(ROOT).join("tests/fixtures/legacy.zsh");
-    for (args, value) in [("codex acc list", "READY"), ("codex 2 web", "CLIENT 2")] {
+    for (args, value) in [
+        ("codex acc ls", "READY"),
+        (
+            "codex-acc-ls --accounts-dir \"$HOME/.codex-accounts\"",
+            "READY",
+        ),
+        ("codex 2 web", "CLIENT 2"),
+    ] {
         let out = run(
             l.command("/bin/zsh")
                 .args(["-fc", &format!("source \"$1\"; {args}"), "test"])

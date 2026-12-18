@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Local};
 use std::{
     collections::HashSet,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -679,7 +679,11 @@ pub fn show(app: &App) -> Result<i32> {
         } else {
             512
         };
-        println!("{}", view.table(width, &Cursor::default()).join("\n"));
+        writeln!(
+            io::stdout(),
+            "{}",
+            view.table(width, &Cursor::default()).join("\n")
+        )?;
     }
     Ok(0)
 }

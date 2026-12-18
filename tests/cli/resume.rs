@@ -401,6 +401,14 @@ fn do_not_import_a_parent_from_another_project() {
     assert!(!body.contains("Sample request"));
 }
 #[test]
+fn a_continuation_cannot_inherit_a_title_from_another_project() {
+    let l = Lab::new();
+    l.log(1, SID1, "Private title", &l.web.with_file_name("service"));
+    l.log(2, SID2, &format!("Continue session {SID1}"), &l.web);
+    l.run(&["2", "resume", "--all", "Private title"], 2);
+    assert!(l.activity("probes").is_empty());
+}
+#[test]
 fn invalid_or_empty_source_leaves_no_partial_note() {
     let l = Lab::new();
     l.shared();

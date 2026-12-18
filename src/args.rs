@@ -69,7 +69,7 @@ impl Local {
                 let p = app.resolve(word)?;
                 if !p.exists() {
                     if config::digits(word) {
-                        invalid!("Account {word} not found. Run codex acc list.")
+                        invalid!("Account {word} not found. Run codex acc ls.")
                     }
                     break;
                 }
@@ -83,7 +83,7 @@ impl Local {
         if !self.pin.is_empty() {
             let p = app.resolve(&self.pin)?;
             if !p.exists() {
-                invalid!("Account {} not found. Run codex acc list.", p.name)
+                invalid!("Account {} not found. Run codex acc ls.", p.name)
             }
             self.pin = p.name;
         }
@@ -145,6 +145,7 @@ pub struct Client {
     pub cd: Option<PathBuf>,
     pub passthrough: bool,
     pub flags: Vec<String>,
+    pub image_flags: Vec<String>,
     pub requests: Vec<String>,
     unsupported: Vec<String>,
     command_index: Option<usize>,
@@ -196,12 +197,22 @@ impl Client {
                         c.keys
                             .insert(format!("config:{}", raw.split('=').next().unwrap().trim()));
                     }
-                    let pair = if inline.is_some() && key.starts_with("--") {
+                    let mut pair = if inline.is_some() && key.starts_with("--") {
                         vec![format!("{key}={value}")]
                     } else {
                         vec![key.to_owned(), value]
                     };
-                    if VALUES.contains(&key) {
+                    if matches!(key, "-i" | "--image") {
+                        // A following option or -- delimits a list of paths.
+                        // Never mistake a second path for the resume ID.
+                        if inline.is_none()
+                            && let Some(count) =
+                                iter.as_slice().iter().position(|s| s.starts_with('-'))
+                        {
+                            pair.extend(iter.by_ref().take(count).cloned());
+                        }
+                        c.image_flags.extend_from_slice(&pair)
+                    } else if VALUES.contains(&key) {
                         c.flags.extend_from_slice(&pair)
                     } else {
                         c.unsupported.push(key.to_owned())
@@ -238,6 +249,10 @@ impl Client {
                 c.identity_index = values.next();
             }
             c.requests = values.map(|i| c.argv[i].clone()).collect();
+        } else if c.command.is_empty() && positional.len() == 1 {
+            // A brand new CLI chat can run out of quota before logging its
+            // very first positional prompt, just like a native resume.
+            c.requests.push(c.argv[positional[0]].clone());
         }
         Ok(c)
     }

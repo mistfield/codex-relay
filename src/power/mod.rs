@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
@@ -332,11 +332,17 @@ fn report(locks: &Path) -> Result<()> {
     match state() {
         Some(true) => {
             if mode == "automatic" && names.is_empty() {
-                println!("No active windows. Use codex nosleep off to restore normal sleep.");
+                writeln!(
+                    io::stdout(),
+                    "No active windows. Use codex nosleep off to restore normal sleep."
+                )?;
             }
-            println!("☾  lid no-sleep: active ({mode}, SleepDisabled = Yes)");
+            writeln!(
+                io::stdout(),
+                "☾  lid no-sleep: active ({mode}, SleepDisabled = Yes)"
+            )?;
         }
-        Some(false) => println!("◦  lid no-sleep: off (SleepDisabled = No)"),
+        Some(false) => writeln!(io::stdout(), "◦  lid no-sleep: off (SleepDisabled = No)")?,
         None => anyhow::bail!("Cannot read SleepDisabled on this Mac."),
     }
     let count = names.len();
@@ -355,9 +361,10 @@ fn report(locks: &Path) -> Result<()> {
     } else {
         "off"
     };
-    println!(
+    writeln!(
+        io::stdout(),
         "   active codex-relay tabs: {count} ({sessions}) · bg caffeinate: {caffeinate} · lid display auto-off: {watcher}"
-    );
+    )?;
     Ok(())
 }
 
@@ -382,12 +389,15 @@ pub fn manage(base: &Path, args: &[String]) -> Result<i32> {
             runtime::remove(&locks.join(AUTO))?;
             ensure_daemon(&locks, CAFF)?;
             ensure_daemon(&locks, LID)?;
-            println!("☾  Manual sleep protection is active. Restore with codex nosleep off.");
+            writeln!(
+                io::stdout(),
+                "☾  Manual sleep protection is active. Restore with codex nosleep off."
+            )?;
         }
         "off" | "disable" | "stop" => {
             let _guard = runtime::mutex(&locks, ".power.lock")?;
             restore(&locks, can_prompt())?;
-            println!("☾  Normal sleep restored.");
+            writeln!(io::stdout(), "☾  Normal sleep restored.")?;
         }
         "ensure-daemons" => {
             let _guard = runtime::mutex(&locks, ".power.lock")?;
@@ -404,12 +414,13 @@ pub fn manage(base: &Path, args: &[String]) -> Result<i32> {
             ensure!(!simulated(), "Display control is disabled in simulation.");
             watch::run(&locks)?;
         }
-        "-h" | "--help" | "help" => println!(
+        "-h" | "--help" | "help" => writeln!(
+            io::stdout(),
             "Closed-lid sleep and display control for Codex
   codex nosleep          Keep the Mac awake with the lid closed
   codex nosleep off      Restore normal sleep
   codex nosleep status   Show sleep settings and open windows"
-        ),
+        )?,
         _ => invalid!("Unknown command '{action}'. Use on, off or status."),
     }
     Ok(0)

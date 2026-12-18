@@ -3,7 +3,8 @@
 use anyhow::{Context, Result};
 use std::os::unix::process::CommandExt;
 use std::{
-    env, fmt, io,
+    env, fmt,
+    io::{self, Write},
     path::Path,
     process::{Command, ExitCode},
 };
@@ -23,9 +24,11 @@ macro_rules! invalid {
 }
 
 mod activity;
+mod app_server;
 mod args;
 mod config;
 mod history;
+mod login;
 mod power;
 mod probe;
 mod profiles;
@@ -43,7 +46,7 @@ fn run() -> Result<i32> {
     let name = Path::new(&exe).file_name().and_then(|n| n.to_str());
     match name {
         Some("codex-acc-ls") => {
-            args.splice(..0, ["acc".into(), "list".into()]);
+            args.splice(..0, ["acc".into(), "ls".into()]);
         }
         Some("codex-nosleep") => args.insert(0, "nosleep".into()),
         _ => {}
@@ -53,7 +56,7 @@ fn run() -> Result<i32> {
         match action.as_str() {
             "--demo" => return ui::status::demo(),
             "--relay-version" => {
-                println!("codex-relay {}", env!("CARGO_PKG_VERSION"));
+                writeln!(io::stdout(), "codex-relay {}", env!("CARGO_PKG_VERSION"))?;
                 return Ok(0);
             }
             _ => {}

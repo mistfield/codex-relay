@@ -6,7 +6,7 @@
 
 ![A Kitty window titled codex · 2 · web. A green moon marks active sleep protection. The second line changes from checking accounts to switching 2 → 3.](docs/status.svg)
 
-The window title carries the profile and project. While Relay checks availability or waits in the queue, the clock keeps moving on the same line. A switch replaces that line for a moment. When Codex opens, the status disappears and your scrollback stays intact.
+The window title shows the profile and project. The second line shows `checking accounts` during a check, `in queue` while waiting and `switching  2 → 3` during a switch. When Codex opens, the status disappears and your scrollback stays intact.
 
 ## Quick start
 
@@ -20,9 +20,9 @@ source "$HOME/.local/bin/codex-relay.zsh"
 codex --demo
 ```
 
-The four-second demo runs offline. In Kitty, watch the title change from `codex · 2 · web` to `codex · 3 · web` as the second line switches. The demo leaves your accounts and power settings alone.
+The four-second demo runs offline. It previews the check, a sample countdown and a switch. In Kitty the title changes from `codex · 2 · web` to `codex · 3 · web`. The demo leaves your accounts and power settings alone.
 
-For your first sign-in, run `command codex login`. If you already use Codex, try `codex acc list`. Add this line to `~/.zshrc` to enable Relay in new tabs.
+For your first sign-in, run `command codex login`. If you already use Codex, try `codex acc ls`. Add this line to `~/.zshrc` to enable Relay in new tabs.
 
 ```sh
 source "$HOME/.local/bin/codex-relay.zsh"
@@ -39,13 +39,22 @@ The installer copies one binary and the shell function to `~/.local/lib/codex-re
 | Continue the most recent one | `codex resume --last` |
 | Search all projects | `codex resume --all` |
 | Open a conversation by ID or exact title | `codex resume "Fix the build"` |
-| See limits and open windows | `codex acc list` |
-| Create a local profile and sign in through Codex | `codex acc add work` |
+| See limits and open windows | `codex acc ls` |
+| Create a local profile and sign in through Chrome Incognito | `codex acc add work` |
 | Choose a profile for launch | `codex work` or `codex 2` |
 | Sign in to a profile again | `codex acc login work` |
+| Check sign-in without restarting the server | `codex acc login work status` |
 | Archive an idle profile and its local history | `codex acc rm work` |
 | Check sleep protection | `codex nosleep status` |
 | Show help or the Relay version | `codex acc help` or `codex --relay-version` |
+
+### Add a profile
+
+`codex acc add work` opens the Codex sign-in link in a new Chrome Incognito window. Finish signing in there or press `Ctrl+C` in the terminal to cancel. Chrome shares one session across [all open Incognito windows](https://support.google.com/chrome/answer/95464?hl=en). Close them all between accounts to start fresh.
+
+If Chrome is unavailable, use `codex acc add work --device-auth`. Relay never falls back to a regular browser window. `codex acc login work` keeps the usual Codex sign-in flow for an existing profile.
+
+To remove a profile from rotation, close its windows and run `codex acc rm work`. After confirmation, Relay stops the profile's background Codex server and moves its folder and local history to `.archive`. The account itself stays with its owner.
 
 ### Find a conversation
 
@@ -53,9 +62,18 @@ Press `/` in `codex resume` and enter part of a title, ID or profile name. Press
 
 The picker reads local history. Relay checks availability only after you choose a conversation. If every eligible profile is busy or at its limit, press `y` to wait or `Enter` to leave. `Ctrl+C` cancels a queued launch.
 
+### While you wait
+
+```text
+☾  no-sleep active
+◷  in queue · next reset 22:54:18 · 03:49 · account 4
+```
+
+In this example, account 4 has 3 minutes and 49 seconds until its next known reset, shown in local time. Relay checks again before launching. A different profile may become free sooner. If there is no confirmed reset time, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message. The title keeps the previous profile until the switch.
+
 ### Read the limits view
 
-![Four example profiles in codex acc list. Profile 1 is busy, 2 is at its five-hour limit, and 3 and 4 are ready.](docs/accounts.svg)
+![Four example profiles in codex acc ls. Profile 1 is busy, 2 is at its five-hour limit, and 3 and 4 are ready.](docs/accounts.svg)
 
 Profile `1` is working on `web`. Profile `2` has 18 minutes to go before its five-hour window resets. `Next → 3` is the current candidate for a fresh launch. Relay checks it again before starting the client.
 
@@ -66,7 +84,7 @@ Profile `1` is working on `web`. Profile `2` has 18 minutes to go before its fiv
 | `w` | Toggle countdowns and local reset dates |
 | `r` · `q` | Refresh or quit |
 
-Email addresses appear in the accounts tab and details. Piping `codex acc list` produces a plain limits table.
+Email addresses appear in the accounts tab and details. Piping `codex acc ls` produces a plain limits table.
 
 ## Configuration
 
@@ -92,14 +110,20 @@ All switches in the [example configuration](examples/config.example.json) start 
 | `auto_no_sleep` | Manage sleep protection while Relay is running |
 | `sandbox`, `approval` | Optional defaults for `--sandbox` and `--ask-for-approval` |
 
-Explicit CLI options take priority. A fresh installation leaves permission settings to Codex.
+Explicit CLI options take priority. A fresh installation leaves permission settings to Codex. For Codex CLI 0.178.0, `approval` accepts `on-request` or `never`. Omit it to use the CLI default.
 
 <details>
 <summary><strong>What does a continuation share?</strong></summary>
 
 A normal resume opens the original conversation on its own profile with the same ID. With `share_history` enabled, Relay can start a **new chat** on a different available profile if the original profile is busy or unavailable. During a running chat, a switch requires an explicit usage-limit event from Codex. Relay never replays `exec` or `review`.
 
-Relay writes a private Markdown snapshot and gives the new client local paths to that note and the original log. The note can include messages, replies, progress updates, image references and recovered attachments. Long histories prioritize recent messages. The continuation prompt and section headings are in Russian. Running processes and tool state stay in the original session.
+Relay collects user messages, replies and progress updates from linked sessions in the same working directory. It merges duplicate records of each message and saves available images alongside the transcript. If a previous log is unavailable, Relay checks the linked local snapshot for a matching session ID and working directory. The note flags gaps in the history.
+
+For a paginated fork, Relay reads the parent up to the recorded fork point. Later edits in the original thread stay there. To attach several images and a new request, separate the paths from the prompt with `--`, as in `codex resume "Fix the build" -i before.png after.png -- "Compare these screenshots"`.
+
+`conversation.md` holds up to 180,000 bytes. For long conversations, Relay also saves the entire recovered transcript in order in `part-0001.md`, `part-0002.md` and so on, each up to 12,000 bytes. When the transcript exceeds the main file's limit, the overview prioritizes the original request and the latest corrections.
+
+The Russian continuation prompt asks the new chat to read every part, follow the latest instructions and verify the current state of the work. Running processes and tool state do not transfer. The prompt includes a path to the original log for checking missing details.
 
 **Enable this only for profiles allowed to share the project and its history.** The receiving client can read that material and send it to the model.
 
@@ -144,7 +168,7 @@ git pull --ff-only
 ./install.sh check
 ```
 
-New launches use the update immediately. If an older window still prints `Waiting #1`, let that session finish. You can try `codex --demo` in another tab without interrupting it.
+New launches use the update immediately. Running windows keep the previous version and may still show `checking accounts` throughout a wait. Try `codex --demo` in another tab without interrupting them. In 1.1.0 the limits command is `codex acc ls`.
 
 To uninstall, turn off any manual protection with `codex nosleep off`, remove the `source` line from `~/.zshrc`, then run `./install.sh uninstall`. Open a fresh tab. Profiles and conversations remain on disk.
 

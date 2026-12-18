@@ -171,6 +171,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     let mut exhausted = HashMap::new();
     let mut started = false;
     let mut pending = cli.requests.first().map_or("", String::as_str);
+    let mut images = cli.image_flags.as_slice();
     loop {
         if hud.enabled {
             hud.awake = power::active();
@@ -196,11 +197,17 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             Some(item) => {
                 cli.check_transfer()?;
                 hud.switching(preferred, name);
-                let prompt = history::prompt(app, item, pending)?;
+                let prompt = history::prompt(app, item, pending, !images.is_empty(), started)?;
                 if !io::stderr().is_terminal() {
                     eprintln!("New chat from local history  ·  account {preferred} → {name}");
                 }
                 let mut flags = cli.flags.clone();
+                flags.extend_from_slice(images);
+                if !images.is_empty() {
+                    // --image accepts multiple paths. Terminate its values
+                    // before passing the generated prompt as a positional.
+                    flags.push("--".into());
+                }
                 flags.push(prompt);
                 flags
             }
@@ -232,8 +239,15 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         }
         if !result.missing_request {
             pending = "";
+            // The attachment now belongs to the recorded message. Reusing
+            // its CLI flag would submit it again, possibly after it expired.
+            images = &[];
         }
-        source = Some(saved);
+        // An immediately exhausted destination may have written only metadata.
+        // Keep the last real source until the continuation itself is recorded.
+        if !result.missing_request || native || source.is_none() {
+            source = Some(saved);
+        }
         started = true;
         let reset = chosen.primary.and_then(|w| w.reset()).unwrap_or(0.);
         exhausted.insert(name.to_owned(), reset.max(now() + 120.));

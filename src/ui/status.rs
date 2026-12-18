@@ -2,15 +2,58 @@
 use super::{ENTER, EXIT, clean, clip, color, err, interactive, size, title};
 use crate::runtime::{home, pause};
 use anyhow::Result;
+use chrono::{DateTime, Local};
 use std::{
     env,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 
 pub const TICK: Duration = Duration::from_millis(125);
-const CHECKING: &str = "checking accounts";
+
+#[derive(Clone, Default, PartialEq)]
+enum Action {
+    #[default]
+    Hidden,
+    Checking,
+    Queued(Option<(i64, String)>),
+    Switching(String),
+}
+
+fn queue_label(next: Option<&(i64, String)>, now: DateTime<Local>, width: usize) -> String {
+    let Some((at, account)) = next else {
+        return "in queue · waiting for a free account".into();
+    };
+    let Some(reset) = DateTime::from_timestamp(*at, 0).map(|t| t.with_timezone(&Local)) else {
+        return "in queue".into();
+    };
+    let seconds = (*at - now.timestamp()).max(0);
+    let timer = if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    };
+    let time = reset.format(if reset.date_naive() == now.date_naive() {
+        "%H:%M:%S"
+    } else {
+        "%d %b %H:%M:%S"
+    });
+    let full = format!("in queue · next reset {time} · {timer}");
+    let named = format!("{full} · account {account}");
+    if named.width() <= width {
+        named
+    } else if full.width() <= width {
+        full
+    } else {
+        format!("in queue · {timer}")
+    }
+}
 
 fn kitty() -> bool {
     env::var_os("KITTY_WINDOW_ID").is_some()
@@ -30,7 +73,7 @@ struct Frame {
     icons: bool,
 }
 impl Frame {
-    fn rows(&self, action: &str, awake: bool) -> Vec<String> {
+    fn rows(&self, action: &Action, awake: bool) -> Vec<String> {
         let mut rows = vec![];
         let with_icon = self.width > 13;
         let available = self.width.saturating_sub(if with_icon { 4 } else { 1 });
@@ -54,9 +97,9 @@ impl Frame {
                 });
             }
         };
-        if awake && (self.height > 1 || action.is_empty()) {
+        if awake && (self.height > 1 || matches!(action, Action::Hidden)) {
             let moon = if self.icons {
-                if action == CHECKING {
+                if matches!(action, Action::Checking | Action::Queued(_)) {
                     char::from_u32(0xe900 + self.tick / 2 % 12).unwrap()
                 } else {
                     '\u{e90c}'
@@ -66,15 +109,20 @@ impl Frame {
             };
             line(moon, "no-sleep active", "no-sleep", 32);
         }
-        if action.starts_with("switching") {
-            line('✦', action, "switching", 36);
-        } else if !action.is_empty() {
+        if let Action::Switching(text) = action {
+            line('✦', text, "switching", 36);
+        } else if !matches!(action, Action::Hidden) {
             let clock = if self.icons {
                 char::from_u32(0xe910 + self.tick % 288).unwrap()
             } else {
                 ['◷', '◶', '◵', '◴'][self.tick as usize % 4]
             };
-            line(clock, action, "checking", 33);
+            if let Action::Queued(next) = action {
+                let label = queue_label(next.as_ref(), Local::now(), available);
+                line(clock, &label, "in queue", 33);
+            } else {
+                line(clock, "checking accounts", "checking", 33);
+            }
         }
         rows
     }
@@ -85,7 +133,7 @@ pub struct Status {
     inline: bool,
     icons: bool,
     color: bool,
-    action: String,
+    action: Action,
     since: Instant,
     awake_since: Option<Instant>,
     previous: Option<(usize, usize, Vec<String>)>,
@@ -99,7 +147,7 @@ impl Status {
             inline,
             icons: enabled && hud_font(),
             color: color(),
-            action: String::new(),
+            action: Action::Hidden,
             since: Instant::now(),
             awake_since: None,
             previous: None,
@@ -109,23 +157,29 @@ impl Status {
         self.previous.is_some()
     }
     pub fn checking(&mut self) {
-        self.show(CHECKING)
+        self.show(Action::Checking)
+    }
+    pub fn queued(&mut self, reset: Option<&(f64, String)>) {
+        self.show(Action::Queued(
+            reset.map(|(at, name)| (*at as i64, clean(name))),
+        ))
     }
     pub fn switching(&mut self, from: &str, to: &str) {
-        if from.is_empty() || to.is_empty() {
-            self.show("switching")
+        let label = if from.is_empty() || to.is_empty() {
+            "switching".to_owned()
         } else {
-            self.show(&format!("switching  {} → {}", clean(from), clean(to)))
-        }
+            format!("switching  {} → {}", clean(from), clean(to))
+        };
+        self.show(Action::Switching(label))
     }
-    fn show(&mut self, action: &str) {
+    fn show(&mut self, action: Action) {
         if !self.enabled {
             return;
         }
         let now = Instant::now();
         if action != self.action || !self.visible() {
             self.since = now;
-            self.action = action.to_owned();
+            self.action = action;
         }
         let (width, height) = size();
         if self.awake && !self.inline {
@@ -138,7 +192,7 @@ impl Status {
             color: self.color,
             icons: self.icons,
         };
-        let rows = frame.rows(action, self.awake);
+        let rows = frame.rows(&self.action, self.awake);
         // A one-column pane has no room for text. Keep the same temporary
         // screen and action until the pane has space again.
         let snapshot = (width, height, rows);
@@ -159,12 +213,12 @@ impl Status {
         if self.previous.take().is_some() {
             err(if self.inline { "\r\x1b[2K" } else { EXIT });
         }
-        self.action.clear();
+        self.action = Action::Hidden;
         self.awake_since = None;
     }
     pub fn launch(&mut self) {
-        if self.action.starts_with("switching") {
-            self.show(&self.action.clone())
+        if matches!(self.action, Action::Switching(_)) {
+            self.show(self.action.clone())
         } else if self.awake && !self.inline {
             self.checking()
         }
@@ -172,19 +226,18 @@ impl Status {
     // Kitty may truncate a static row when a split shrinks. Recompute the
     // frame even during a hold. Unchanged rows cost no terminal writes.
     fn hold_until(&mut self, end: Instant) -> Result<()> {
-        let action = self.action.clone();
         loop {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining <= TICK {
                 return pause(remaining);
             }
             pause(TICK)?;
-            self.show(&action);
+            self.show(self.action.clone());
         }
     }
     pub fn before_client(&mut self) -> Result<()> {
         let mut end = Instant::now();
-        if self.action.starts_with("switching") {
+        if matches!(self.action, Action::Switching(_)) {
             end = end.max(self.since + Duration::from_millis(400))
         }
         if let Some(start) = self.awake_since {
@@ -211,7 +264,11 @@ pub fn demo() -> Result<i32> {
             color: false,
             icons: false,
         };
-        println!("{}", f.rows(CHECKING, true).join("\n"));
+        writeln!(
+            io::stdout(),
+            "{}",
+            f.rows(&Action::Checking, true).join("\n")
+        )?;
         return Ok(0);
     }
     // Only use a temporary title where we can save and restore the old one.
@@ -232,7 +289,12 @@ fn play_demo(mut hud: Status, preview_title: bool) -> Result<i32> {
         title("codex · 2 · web");
     }
     hud.checking();
-    hud.hold_until(Instant::now() + Duration::from_millis(2500))?;
+    hud.hold_until(Instant::now() + Duration::from_secs(1))?;
+    hud.show(Action::Queued(Some((
+        Local::now().timestamp() + 2,
+        "3".into(),
+    ))));
+    hud.hold_until(Instant::now() + Duration::from_millis(1500))?;
     if preview_title {
         title("codex · 3 · web");
     }
@@ -246,6 +308,25 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     #[test]
+    fn countdown_uses_local_reset_date_and_never_goes_negative() {
+        let now = Local::now();
+        let later = now + chrono::Duration::seconds(90_061);
+        let next = (later.timestamp(), "work".to_owned());
+        let wide = queue_label(Some(&next), now, 80);
+        assert!(wide.contains(&later.format("%d %b %H:%M:%S").to_string()));
+        assert!(wide.contains("25:01:01 · account work"));
+        assert_eq!(queue_label(Some(&next), now, 24), "in queue · 25:01:01");
+        let final_minute = later - chrono::Duration::seconds(23);
+        assert_eq!(
+            queue_label(Some(&next), final_minute, 18),
+            "in queue · 00:23"
+        );
+        assert_eq!(
+            queue_label(Some(&next), later + chrono::Duration::seconds(1), 18),
+            "in queue · 00:00"
+        );
+    }
+    #[test]
     fn never_wraps_even_in_split_panes() {
         for width in 1..85 {
             for height in [1, 2, 24] {
@@ -256,8 +337,14 @@ mod tests {
                     color: false,
                     icons: true,
                 };
-                for action in ["", CHECKING, "switching  1 → long-profile-name"] {
-                    let rows = f.rows(action, true);
+                for action in [
+                    Action::Hidden,
+                    Action::Checking,
+                    Action::Queued(None),
+                    Action::Queued(Some((Local::now().timestamp() + 450, "2".into()))),
+                    Action::Switching("switching  1 → long-profile-name".into()),
+                ] {
+                    let rows = f.rows(&action, true);
                     assert!(rows.len() <= height.min(2));
                     assert!(
                         rows.iter()
@@ -265,7 +352,7 @@ mod tests {
                     );
                 }
                 assert!(
-                    f.rows(CHECKING, false)
+                    f.rows(&Action::Checking, false)
                         .iter()
                         .all(|row| !row.contains("no-sleep"))
                 );
@@ -283,7 +370,7 @@ mod tests {
                     icons: true,
                     color: false,
                 }
-                .rows(CHECKING, true)
+                .rows(&Action::Checking, true)
             })
             .collect();
         assert_eq!(frames[0], frames[288]);

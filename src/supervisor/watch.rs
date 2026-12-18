@@ -53,8 +53,9 @@ impl Events {
             return;
         }
         let p = &record["payload"];
-        if record["type"] == "response_item" && p["type"] == "message" && p["role"] == "user" {
-            self.user |= history::is_user_input(&p["content"]);
+        if history::user_input(record).is_some() {
+            self.user = true;
+            self.turn = true;
         }
         if record["type"] != "event_msg" {
             return;
@@ -66,18 +67,9 @@ impl Events {
                     .is_some_and(|s| s.eq_ignore_ascii_case("usage_limit_exceeded"));
             }
             Some("task_started") => self.turn = true,
-            Some("user_message") => {
-                self.turn = true;
-                self.user = true;
+            Some("item_completed") if p["item"]["type"] == "CommandExecution" => {
+                self.command = true
             }
-            Some("item_completed") => match p["item"]["type"].as_str() {
-                Some("UserMessage") => {
-                    self.turn = true;
-                    self.user = true;
-                }
-                Some("CommandExecution") => self.command = true,
-                _ => {}
-            },
             _ => {}
         }
     }
@@ -87,7 +79,7 @@ impl Events {
         let mut result = Events::default();
         let mut buf = vec![];
         loop {
-            let n = sessions::line(&mut log, &mut buf, 16 * 1024 * 1024)?;
+            let n = sessions::line(&mut log, &mut buf, sessions::RECORD_LIMIT)?;
             if n == 0 {
                 break;
             }

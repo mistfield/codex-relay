@@ -1,8 +1,10 @@
 //! Local profiles and reversible operations. Authentication stays in the Codex CLI.
+mod daemon;
+
 use crate::{
     App,
     activity::{self, Lease},
-    config, probe,
+    config, login, probe,
     runtime::{self, home, private_dir},
     ui,
 };
@@ -11,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     cmp::Ordering,
-    fs,
-    io::{self, Write},
-    os::unix::fs::{self as unix, DirBuilderExt, MetadataExt},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, Write},
+    os::fd::AsRawFd,
+    os::unix::fs::{self as unix, DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +30,33 @@ pub struct Profile {
     pub is_default: bool,
 }
 impl Profile {
+    // A short-lived stdio probe may write caches even after its last reply.
+    // Lock the home itself, so neither probes nor archive need to create it.
+    pub fn lock_home(&self, exclusive: bool) -> Result<File> {
+        let home = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&self.dir)?;
+        let mode = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH | libc::LOCK_NB
+        };
+        while unsafe { libc::flock(home.as_raw_fd(), mode) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+            runtime::check()?;
+        }
+        let m = home.metadata()?;
+        ensure!(
+            (m.dev(), m.ino()) == identity(self)?,
+            "The profile changed."
+        );
+        Ok(home)
+    }
+
     pub fn exists(&self) -> bool {
         self.dir.symlink_metadata().is_ok_and(|m| m.is_dir())
     }
@@ -163,8 +194,8 @@ A ready account is selected automatically. If none is ready, press y to wait
 or Enter to exit. Project shortcuts live in ~/.config/codex-relay/config.json.
 
 Accounts
-  codex acc list           Show limits and open windows
-  codex acc add <name>     Create a local profile and sign in
+  codex acc ls             Show limits and open windows
+  codex acc add <name>     Create a profile and sign in via Chrome Incognito
   codex acc login <name>   Sign in to an existing profile
   codex acc rm <name>      Archive an idle profile and its history
 
@@ -189,32 +220,82 @@ fn identity(p: &Profile) -> Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
+fn confirm_archive(name: &str) -> Result<bool> {
+    write!(
+        io::stdout(),
+        "Archive profile {name} and its local history? [y/N] "
+    )?;
+    io::stdout().flush()?;
+    // read_line retries interrupted reads. Keep canonical input and check for
+    // cancellation even when a pipe is open with only a partial answer.
+    let mut input = io::stdin().lock();
+    let mut answer = Vec::new();
+    loop {
+        runtime::check()?;
+        if !runtime::ready(input.as_raw_fd(), Duration::from_millis(100))? {
+            continue;
+        }
+        let chunk = input.fill_buf()?;
+        let end = chunk.iter().position(|&c| c == b'\n');
+        let n = end.unwrap_or(chunk.len());
+        if answer.len() + n > 128 {
+            return Ok(false);
+        }
+        answer.extend_from_slice(&chunk[..n]);
+        if end.is_some() || chunk.is_empty() {
+            break;
+        }
+        input.consume(n);
+    }
+    runtime::check()?;
+    let answer = std::str::from_utf8(&answer)?.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
 pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
     let action = args.first().map_or("help", String::as_str);
     if matches!(action, "help" | "-h" | "--help") {
-        println!("{HELP}");
+        writeln!(io::stdout(), "{HELP}")?;
         return Ok(0);
     }
     let mut rest = &args[1..];
-    if action == "list" {
+    if action == "ls" {
         if matches!(rest.first().map(String::as_str), Some("--accounts-dir")) && rest.len() >= 2 {
             app.base = runtime::resolve(Path::new(&rest[1]), &std::env::current_dir()?);
             app.locks = app.base.join(".relay-locks");
             rest = &rest[2..];
         }
         if rest.len() == 1 && matches!(&*rest[0], "-h" | "--help") {
-            println!(
-                "usage: codex acc list [-h]\n\nBrowse limits and open sessions.\nTab switches views. Enter opens details. Press w for reset dates, r to refresh and q to quit."
-            );
+            writeln!(
+                io::stdout(),
+                "usage: codex acc ls [-h]\n\nBrowse limits and open sessions.\nTab switches views. Enter opens details. Press w for reset dates, r to refresh and q to quit."
+            )?;
             return Ok(0);
         }
         if !rest.is_empty() {
-            invalid!("usage: codex acc list [-h]")
+            invalid!("usage: codex acc ls [-h]")
         }
         return ui::accounts::show(app);
     }
     if !matches!(action, "add" | "rm" | "login") {
         invalid!("Unknown account command '{action}'. Run codex acc help.")
+    }
+    if rest.iter().any(|s| matches!(s.as_str(), "-h" | "--help"))
+        || rest.get(1).is_some_and(|s| s == "help")
+    {
+        let usage = match action {
+            "add" => {
+                "add <name> [--device-auth | --with-api-key | --with-access-token]\nSign in via Chrome Incognito unless another method is specified."
+            }
+            "login" => {
+                "login <name> [login options | status]\nSign in again or check the existing sign-in."
+            }
+            _ => {
+                "rm [-f | --force] <name>\nArchive an idle profile. Use --force to skip confirmation."
+            }
+        };
+        writeln!(io::stdout(), "usage: codex acc {usage}")?;
+        return Ok(0);
     }
     let force =
         action == "rm" && matches!(rest.first().map(String::as_str), Some("-f" | "--force"));
@@ -224,10 +305,40 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
     if rest.is_empty() || action == "rm" && rest.len() != 1 {
         invalid!("Usage: codex acc {action} <name>")
     }
+    let options = &rest[1..];
+    if action == "add"
+        && !options.is_empty()
+        && !options.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "--device-auth" | "--with-api-key" | "--with-access-token"
+            )
+        })
+    {
+        invalid!("Choose a sign-in method. Run codex acc add --help.")
+    }
     let p = app.resolve(&rest[0])?;
     let name = &p.name;
     if p.is_default && action != "login" {
         invalid!("Account 1 is the default profile. Use codex acc login 1 to sign in.")
+    }
+    // On a case-insensitive volume, a different spelling can open the same
+    // directory while missing its reservation in the name-keyed busy map.
+    if action != "add"
+        && !p.is_default
+        && p.exists()
+        && !app.catalog()?.iter().any(|entry| entry.name == *name)
+    {
+        invalid!("Check the spelling of account '{name}'. Run codex acc ls.")
+    }
+    if action == "login" && options == ["status"] {
+        if !p.exists() {
+            invalid!("Account '{name}' not found.")
+        }
+        let _home = p.lock_home(false)?;
+        let mut cmd = Command::new(&app.binary);
+        p.configure(&mut cmd);
+        return Ok(runtime::code(cmd.args(["login", "status"]).status()?));
     }
     let external = || activity::outside(app, std::slice::from_ref(&p), true);
     let check = |active: &activity::Busy| -> Result<()> {
@@ -253,12 +364,8 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
     if action == "rm" && !force {
         check(&external()?)?;
         original = Some(identity(&p)?);
-        print!("Archive profile {name} and its local history? [y/N] ");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            println!("Cancelled.");
+        if !confirm_archive(name)? {
+            writeln!(io::stdout(), "Cancelled.")?;
             return Ok(0);
         }
     }
@@ -269,14 +376,25 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         runtime::check()?;
         check(&active)?;
         if action == "rm" {
-            if let Some(old) = original
-                && old != identity(&p)?
-            {
+            let before = identity(&p)?;
+            if original.is_some_and(|old| old != before) {
                 invalid!("The profile changed during confirmation. Try again.")
             }
+            let _home = p.lock_home(true)?;
+            runtime::check()?;
+            daemon::stop(app, &p)?;
+            runtime::check()?;
+            if before != identity(&p)? {
+                invalid!("The profile changed while stopping Codex. Try again.")
+            }
+            check(&external()?)?;
             probe::invalidate(app)?;
             let dest = archive(&p, &app.base, name)?;
-            println!("Archived profile {name} at {}", dest.display());
+            writeln!(
+                io::stdout(),
+                "Archived profile {name} at {}",
+                dest.display()
+            )?;
             return Ok(0);
         }
         lease.publish(json!({"account":name,"profile_dir":p.dir,"cwd":"","operation":action}))?;
@@ -292,15 +410,19 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         p.link_config(app)?;
         let mut cmd = Command::new(&app.binary);
         p.configure(&mut cmd);
-        let rc = runtime::code(
-            cmd.arg("login")
-                .args(&rest[1..])
-                .status()
-                .context("Could not launch Codex login")?,
-        );
-        if rc != 0 {
-            eprintln!("Sign-in failed for account {name}.");
-            return Ok(rc);
+        if action == "add" && options.is_empty() {
+            login::incognito(&mut cmd, name)?;
+        } else {
+            let rc = runtime::code(
+                cmd.arg("login")
+                    .args(options)
+                    .status()
+                    .context("Could not launch Codex login")?,
+            );
+            if rc != 0 {
+                eprintln!("Sign-in failed for account {name}.");
+                return Ok(rc);
+            }
         }
         signed_in = true;
         if action == "login" {

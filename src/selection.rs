@@ -144,7 +144,7 @@ fn consent(hud: &mut Status, pin: &str) -> Result<bool> {
         format!("Account {pin} unavailable.")
     };
     if !ui::interactive() || !io::stderr().is_terminal() {
-        eprintln!("{message} Run codex acc list.");
+        eprintln!("{message} Run codex acc ls.");
         return Ok(false);
     }
     let term = ui::Terminal::cbreak()?;
@@ -188,6 +188,7 @@ fn fingerprint(entries: &[Entry]) -> Vec<(i32, String, u64)> {
 }
 struct Wait {
     delay: Duration,
+    next_reset: Option<(f64, String)>,
     local: Vec<(i32, String, u64)>,
     external: Busy,
 }
@@ -203,7 +204,7 @@ fn wait(
     let mut external_check = local_check + Duration::from_secs(2);
     while Instant::now() < deadline {
         runtime::check()?;
-        hud.checking();
+        hud.queued(state.next_reset.as_ref());
         if Instant::now() >= local_check {
             if fingerprint(&activity::entries(&app.locks, false)) != state.local
                 || inventory.changed(app)
@@ -325,7 +326,7 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             });
             ensure!(
                 possible,
-                "No verified usage data for an available account. Run codex acc list."
+                "No verified usage data for an available account. Run codex acc ls."
             );
             let ts = now();
             let upcoming = next_reset(&rows, &live.busy, &req, ts);
@@ -341,6 +342,11 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
                 .map_or(30, |(at, _)| ((at - ts).ceil() as u64).max(1));
             Wait {
                 delay: Duration::from_secs(delay.min(activity::poll_secs())),
+                // A local cooldown is a reason to retry later, not a reset
+                // time reported by Codex. Never display it as one.
+                next_reset: upcoming
+                    .into_iter()
+                    .find(|(_, name)| !excluded.contains(name)),
                 local: fingerprint(&entries),
                 external,
             }

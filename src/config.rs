@@ -80,15 +80,16 @@ impl Settings {
                 "sandbox",
                 &["read-only", "workspace-write", "danger-full-access"][..],
             ),
-            (
-                "approval",
-                &["untrusted", "on-failure", "on-request", "never"][..],
-            ),
+            ("approval", &["on-request", "never"][..]),
         ] {
             if let Some(value) = object.get(key)
                 && !value.as_str().is_some_and(|s| allowed.contains(&s))
             {
-                invalid!("Invalid {key} setting in {}.", file.display())
+                invalid!(
+                    "Invalid {key} setting in {}. Choose {} or omit the setting.",
+                    file.display(),
+                    allowed.join(" or ")
+                )
             }
         }
         let Ok(mut config) = serde_json::from_value::<Settings>(raw) else {
@@ -187,6 +188,8 @@ mod tests {
             r#"{"projects":{"app":"/tmp"}}"#,
             r#"{"projects":{"web":"."}}"#,
             r#"{"approval":"xyz"}"#,
+            r#"{"approval":"on-failure"}"#,
+            r#"{"approval":"untrusted"}"#,
             r#"{"share_history":1}"#,
             r#"{"auto_no_sleep":"true"}"#,
             r#"{"unknown":false}"#,

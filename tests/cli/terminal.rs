@@ -163,6 +163,29 @@ fn active(l: &Lab, args: &[&str]) -> Command {
 }
 
 #[test]
+fn interrupting_archive_confirmation_needs_no_extra_keystroke() {
+    let l = Lab::new();
+    let mut p = Pty::start(&mut l.cmd(&["acc", "rm", "2"]));
+    p.until("[y/N]");
+    p.interrupt();
+    p.finish(130);
+    assert!(l.profile(2).is_dir());
+    assert!(l.activity("launches").is_empty());
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
+fn cancelling_incognito_sign_in_releases_the_profile() {
+    let l = Lab::new();
+    let mut p = Pty::start(l.cmd(&["acc", "add", "work"]).env("LOGIN_MODE", "hold"));
+    p.until("Press Ctrl+C to cancel");
+    p.interrupt();
+    p.finish(130);
+    assert_eq!(l.count(), 0);
+    assert!(!l.base.join("work").exists());
+    l.run(&["acc", "add", "work"], 0);
+}
+#[test]
 fn every_switch_uses_a_single_temporary_screen() {
     let l = Lab::new();
     l.shared();
@@ -223,6 +246,7 @@ fn repeated_queue_cycles_keep_the_same_hud() {
         .0;
     assert_eq!(wait.matches(ENTER).count(), 2);
     assert!(wait.matches(CHECK).count() >= 4);
+    assert!(wait.contains("in queue · waiting for a free account"));
     assert!(wait.contains(AWAKE) && wait.contains("switching  1 → 2"));
     for s in [
         "\r",
@@ -236,6 +260,35 @@ fn repeated_queue_cycles_keep_the_same_hud() {
     ] {
         assert!(!wait.contains(s));
     }
+    assert_eq!(l.count(), 0);
+}
+#[test]
+fn queued_handoff_shows_a_real_reset_and_resumes_in_the_same_screen() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    l.status(["ok", "timed", "weekly"]);
+    let reset = chrono::Local::now() + chrono::Duration::minutes(15);
+    let mut p = Pty::start(
+        active(&l, &[])
+            .env("TEST_RESET_AT", reset.timestamp().to_string())
+            .env("CODEX_RELAY_WAIT_POLL_SEC", "4"),
+    );
+    p.until("CLIENT 1");
+    let waiting = p.until("in queue · next reset");
+    assert!(
+        waiting.contains(&reset.format("%H:%M:%S").to_string()),
+        "{waiting}"
+    );
+    assert!(waiting.contains("account 2"));
+    p.resize(26, 2);
+    p.until("in queue · 14:");
+    p.resize(88, 20);
+    p.until("in queue · next reset");
+    l.put("probe-2", "ok");
+    let out = p.finish(0);
+    assert!(out.contains("switching  1 → 2") && out.contains("CLIENT 2"));
+    assert_eq!(out.matches(ENTER).count(), out.matches(EXIT).count());
     assert_eq!(l.count(), 0);
 }
 #[test]
@@ -296,6 +349,7 @@ fn queue_consent_is_erased_and_cancellation_releases_the_slot() {
     p.until("Wait? [y/N]");
     p.key("Y");
     p.until(CHECK);
+    p.until("in queue · waiting for a free account");
     assert_eq!(l.count(), 4);
     p.interrupt();
     let text = p.finish(130);
@@ -317,7 +371,7 @@ fn account_tabs_show_emails_only_on_request() {
     let l = Lab::new();
     l.status(["ok", "error", "weekly"]);
     l.lock("2", json!({}));
-    let mut p = Pty::start(&mut l.cmd(&["acc", "list"]));
+    let mut p = Pty::start(&mut l.cmd(&["acc", "ls"]));
     let first = p.until("Limits unavailable for 2");
     assert!(
         first.contains("[Limits]") && first.contains("WEEK LEFT") && !first.contains("@example")
@@ -342,7 +396,7 @@ fn account_tabs_show_emails_only_on_request() {
 fn accounts_can_be_closed_while_a_probe_is_blocked() {
     let l = Lab::new();
     l.status(["slow"; 3]);
-    let mut p = Pty::start(&mut l.cmd(&["acc", "list"]));
+    let mut p = Pty::start(&mut l.cmd(&["acc", "ls"]));
     p.until("CHECKING");
     p.key("\t");
     p.until("[Accounts]");
@@ -353,7 +407,7 @@ fn accounts_can_be_closed_while_a_probe_is_blocked() {
 #[test]
 fn account_refresh_does_not_move_selection() {
     let l = Lab::new();
-    let mut p = Pty::start(l.cmd(&["acc", "list"]).env("PROBE_DELAY", "0.2"));
+    let mut p = Pty::start(l.cmd(&["acc", "ls"]).env("PROBE_DELAY", "0.2"));
     p.until("Next → 1");
     p.key("j");
     p.until(">  2");
@@ -369,7 +423,7 @@ fn account_refresh_does_not_move_selection() {
 #[test]
 fn local_occupancy_changes_without_extra_network_requests() {
     let l = Lab::new();
-    let mut p = Pty::start(&mut l.cmd(&["acc", "list"]));
+    let mut p = Pty::start(&mut l.cmd(&["acc", "ls"]));
     p.until("Next → 1");
     l.lock("1", json!({}));
     let active = p.until("BUSY");
@@ -440,6 +494,7 @@ fn preview_never_reads_settings_or_starts_the_client() {
     );
     let first = p.until(CHECK);
     assert!(first.contains("\x1b[32m\u{e900}") && first.contains("\x1b[33m\u{e910}"));
+    p.until("in queue · next reset");
     p.until("switching  2 → 3");
     let out = p.finish(0);
     assert_eq!(out.matches(ENTER).count(), 1);

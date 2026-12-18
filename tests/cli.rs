@@ -12,6 +12,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "cli/history.rs"]
+mod history;
 #[path = "cli/install.rs"]
 mod install;
 #[path = "cli/launch.rs"]
@@ -98,6 +100,13 @@ impl Lab {
             fs::create_dir_all(path).unwrap();
         }
         executable(&bin.join("codex"), include_str!("fixtures/client.zsh"));
+        executable(
+            &bin.join("open"),
+            r#"#!/bin/zsh -f
+print -rl -- "$@" >> "$HOME/browser"
+exit "${OPEN_EXIT:-0}"
+"#,
+        );
         let lab = Self {
             _dir: dir,
             home,
@@ -131,6 +140,7 @@ impl Lab {
             .env("NO_COLOR", "1")
             .env("CODEX_NOSLEEP_FAKE_STATE", "0")
             .env("CODEX_RELAY_CODEX_BIN", self.bin.join("codex"))
+            .env("CODEX_RELAY_OPEN_BIN", self.bin.join("open"))
             .env("CODEX_RELAY_GRACE_SEC", "0")
             .env("CODEX_RELAY_DRAIN_SEC", "0")
             .current_dir(&self.web)

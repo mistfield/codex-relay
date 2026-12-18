@@ -1,19 +1,19 @@
 //! Query the official CLI over newline-delimited JSON-RPC. Never read auth files.
 use crate::{
     App,
+    app_server::AppServer,
     profiles::Profile,
-    runtime::{self, Helper, now},
+    runtime::{self, now},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::{Read, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
@@ -132,68 +132,31 @@ fn rpc(
     quick: bool,
     cancel: &AtomicBool,
 ) -> Result<(Value, Value)> {
+    let _home = (!profile.is_default)
+        .then(|| profile.lock_home(false))
+        .transpose()?;
     let mut cmd = Command::new(binary);
     profile.configure(&mut cmd);
-    let mut child = Helper(
-        cmd.args(["app-server", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let mut input = child.0.stdin.take().unwrap();
-    let mut output = child.0.stdout.take().unwrap();
-    let mut send = |msg: Value| -> Result<()> {
-        writeln!(input, "{msg}")?;
-        Ok(())
-    };
-    send(
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-acc-ls","version":env!("CARGO_PKG_VERSION")}}}),
-    )?;
-    let deadline = Instant::now() + Duration::from_secs(if quick { 5 } else { 12 });
-    let mut initialized = false;
-    let mut acc = None;
-    let mut limits = None;
-    let mut pending = Vec::new();
-    let mut buf = [0u8; 32768];
-    while Instant::now() < deadline && !cancelled(cancel) {
-        if !runtime::ready(output.as_raw_fd(), Duration::from_millis(50))? {
-            continue;
+    let timeout = Duration::from_secs(if quick { 5 } else { 12 });
+    let mut server = AppServer::connect(&mut cmd, "codex-acc-ls", timeout, Some(cancel))?;
+    server.send(json!({
+        "jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}
+    }))?;
+    server.send(json!({
+        "jsonrpc":"2.0","id":3,"method":"account/rateLimits/read",
+        "params":{"excludeResetCreditDetails":true}
+    }))?;
+    let mut acc = Value::Null;
+    let mut limits = Value::Null;
+    while acc.is_null() || limits.is_null() {
+        let msg = server.recv()?;
+        match msg["id"].as_i64() {
+            Some(2) => acc = msg,
+            Some(3) => limits = msg,
+            _ => {}
         }
-        let n = output.read(&mut buf)?;
-        ensure!(n > 0, "Closed connection");
-        pending.extend_from_slice(&buf[..n]);
-        let mut start = 0;
-        while let Some(i) = pending[start..].iter().position(|&b| b == b'\n') {
-            let part = &pending[start..start + i];
-            start += i + 1;
-            let Ok(msg) = serde_json::from_slice::<Value>(part) else {
-                continue;
-            };
-            match msg["id"].as_i64() {
-                Some(1) if !initialized => {
-                    ensure!(msg["error"].is_null(), "Initialization failed");
-                    initialized = true;
-                    send(json!({"jsonrpc":"2.0","method":"initialized"}))?;
-                    send(
-                        json!({"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}),
-                    )?;
-                    send(
-                        json!({"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}),
-                    )?;
-                }
-                Some(2) if initialized => acc = Some(msg),
-                Some(3) if initialized => limits = Some(msg),
-                _ => {}
-            }
-            if acc.is_some() && limits.is_some() {
-                return Ok((acc.take().unwrap(), limits.take().unwrap()));
-            }
-        }
-        pending.drain(..start);
-        ensure!(pending.len() < 8 * 1024 * 1024, "Oversized reply");
     }
-    bail!("timeout")
+    Ok((acc, limits))
 }
 fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
     let mut row = Row::new(profile, State::Unknown);
@@ -229,12 +192,20 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
         };
         return row;
     }
-    let denied = match result.get("ordinaryUsageAllowed") {
-        Some(Value::Bool(allowed)) => !allowed,
-        None | Some(Value::Null) => false,
+    let allowed = match result.get("ordinaryUsageAllowed") {
+        Some(Value::Bool(allowed)) => Some(*allowed),
+        // Older servers omit this field. An explicit null from a newer
+        // server means it could not verify ordinary usage for this account.
+        None => Some(true),
+        Some(Value::Null) => None,
         Some(_) => return row,
     };
     let data = &result["rateLimits"];
+    let denied = allowed == Some(false)
+        || data["spendControlReached"] == true
+        || data["rateLimitReachedType"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
     if let Some(plan) = data["planType"].as_str() {
         row.plan = plan.to_owned();
     }
@@ -251,6 +222,8 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
             State::HourLimit
         } else if denied {
             State::Limit
+        } else if allowed.is_none() {
+            State::Unknown
         } else {
             State::Ok
         };
@@ -271,7 +244,9 @@ pub fn inspect(binary: &Path, profile: &Profile, quick: bool, cancel: &AtomicBoo
                 thread::sleep(Duration::from_millis(30));
             }
         }
-        if cancelled(cancel) {
+        // A retry from an old accounts screen must not recreate a home
+        // that was archived while the screen was open.
+        if cancelled(cancel) || (!profile.is_default && !profile.exists()) {
             break;
         }
         match rpc(binary, profile, quick, cancel) {
@@ -513,7 +488,33 @@ mod tests {
         assert!(decode(profile.clone(), &account, &limits).verified());
         limits["result"]["ordinaryUsageAllowed"] = json!("false");
         assert!(!decode(profile.clone(), &account, &limits).verified());
+        limits["result"]["ordinaryUsageAllowed"] = Value::Null;
+        assert_eq!(
+            decode(profile.clone(), &account, &limits).status,
+            State::Unknown
+        );
+        limits["result"]["rateLimits"]["primary"]["usedPercent"] = json!(100);
+        assert_eq!(
+            decode(profile.clone(), &account, &limits).status,
+            State::HourLimit
+        );
+        limits["result"]["rateLimits"]["primary"]["usedPercent"] = json!(8);
         limits["result"]["ordinaryUsageAllowed"] = json!(true);
+        for (field, value) in [
+            ("spendControlReached", json!(true)),
+            (
+                "rateLimitReachedType",
+                json!("workspace_member_usage_limit_reached"),
+            ),
+        ] {
+            limits["result"]["rateLimits"][field] = value;
+            assert_eq!(
+                decode(profile.clone(), &account, &limits).status,
+                State::Limit
+            );
+            limits["result"]["rateLimits"][field] = Value::Null;
+        }
+        assert!(decode(profile.clone(), &account, &limits).verified());
         account["error"] = json!({"message":"unavailable"});
         assert!(!decode(profile, &account, &limits).verified());
     }

@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+pub const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 pub const UUID: &str = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 pub fn is_id(s: &str) -> bool {
     static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i)^{UUID}$")).unwrap());
@@ -257,7 +258,13 @@ pub fn list(
     let mut rows = vec![];
     for profile in catalog {
         let start = rows.len();
-        let names = titles(&profile.dir);
+        // ID lookups only need verified metadata. Avoid rereading the entire
+        // title index of every profile at each step in a long continuation.
+        let names = if lookup.is_none() {
+            titles(&profile.dir)
+        } else {
+            HashMap::new()
+        };
         for (path, m) in rollouts(&profile.dir, lookup, 0.) {
             let Some((id, cwd, meta)) = open_log(&path)
                 .ok()
@@ -307,6 +314,7 @@ pub fn list(
             while let Some(key) = &origin.parent
                 && visited.insert(&origin.id)
                 && let Some(other) = latest.get(key)
+                && other.cwd == row.cwd
             {
                 origin = other;
             }

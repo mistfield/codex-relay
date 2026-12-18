@@ -14,9 +14,10 @@ if [[ "${1:-} ${2:-}" == 'app-server --stdio' ]]; then
   if [[ "$mode" == transient ]]; then print ok > "$HOME/probe-$id"; mode=error; fi
   if [[ -n ${PROBE_DELAY:-} ]]; then /bin/sleep "$PROBE_DELAY"; fi
   account='{"type":"chatgpt","email":"test'$id'@example.org","planType":"plus"}'
-  short=0 week=22 allowed=true
+  short=0 week=22 allowed=true reset=null
   case $mode in
     five) short=100 ;;
+    timed) short=100; reset=${TEST_RESET_AT:?} ;;
     weekly) week=100 ;;
     deny) allowed=false ;;
     guest) account=null ;;
@@ -25,12 +26,29 @@ if [[ "${1:-} ${2:-}" == 'app-server --stdio' ]]; then
   while IFS= read -r line; do
     case $line in
       *'"method":"initialize"'*) print -r -- '{"id":1,"result":{}}' ;;
+      *'"method":"account/login/start"'*)
+        [[ "$line" == *'"type":"chatgpt"'* ]] || exit 3
+        print -r -- "$id" >> "$HOME/signins"
+        url='https://auth.openai.com/oauth/authorize?state=fixture&param=x%2By'
+        case ${LOGIN_MODE:-} in
+          refused) print -r -- '{"id":2,"error":{"message":"private details"}}'; exit 0 ;;
+          bad-url) url='https://auth.openai.com.example.org/fixture' ;;
+        esac
+        print -r -- '{"id":2,"result":{"type":"chatgpt","loginId":"new","authUrl":"'$url'"}}'
+        print -r -- '{"method":"account/login/completed","params":{"loginId":"other","success":true}}'
+        case ${LOGIN_MODE:-} in
+          hold) printf '{"method":'; continue ;;
+          failed) print -r -- '{"method":"account/login/completed","params":{"loginId":"new","success":false,"error":"private details"}}' ;;
+          *) print -r -- '{"method":"account/login/completed","params":{"loginId":"new","success":true}}' ;;
+        esac
+        exit 0 ;;
+      *'"method":"account/login/cancel"'*) exit 0 ;;
       *'"method":"account/read"'*) print -r -- '{"id":2,"result":{"account":'$account'}}' ;;
       *'"method":"account/rateLimits/read"'*)
         case "$mode" in
           missing) print -r -- '{"id":3,"result":{}}' ;;
           error) print -r -- '{"id":3,"error":{"message":"offline"}}' ;;
-          *) print -r -- '{"id":3,"result":{"ordinaryUsageAllowed":'$allowed',"rateLimits":{"primary":{"usedPercent":'$short'},"secondary":{"usedPercent":'$week'}}}}' ;;
+          *) print -r -- '{"id":3,"result":{"ordinaryUsageAllowed":'$allowed',"rateLimits":{"primary":{"usedPercent":'$short',"resetsAt":'$reset'},"secondary":{"usedPercent":'$week'}}}}' ;;
         esac
         exit 0 ;;
     esac
