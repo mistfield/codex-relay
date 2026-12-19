@@ -1,42 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="740" height="188" viewBox="0 0 740 188" role="img" aria-labelledby="title desc">
-  <title id="title">Codex Relay · web</title>
-  <desc id="desc">When sleep protection is active, the second line changes in place from checking accounts to switching 2 to 3.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="202" viewBox="0 0 800 202" role="img" aria-labelledby="title desc">
+  <title id="title">codex --demo</title>
+  <desc id="desc">The second line changes from checking accounts to switching from 2 to 3. The temporary title shows both numbers, then settles on account 3 in web.</desc>
   <style>
-    text { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 25px; font-weight: 500 }
-    .caption { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; font-size: 17px; font-weight: 600; fill: #aaaec2 }
-    .switch { opacity: 0 }
+    text { font-family: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 28px; font-weight: 500 }
+    .caption { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; font-size: 18px; font-weight: 600; fill: #aaaec2; text-anchor: middle }
+    .check, .final, .glint, .ray { opacity: 0 }
     @media (prefers-reduced-motion: no-preference) {
-      .check { animation: check 6s steps(1,end) infinite }
-      .switch { animation: change 6s steps(1,end) infinite }
-      .hand { animation: tick 3s steps(24) infinite; transform-origin: 42px 137px }
-      .moon { animation: glow 3s ease-in-out infinite }
+      .check { animation: check 4s steps(1, end) infinite }
+      .switch { animation: change 4s steps(1, end) infinite }
+      .route { animation: route 4s steps(1, end) infinite }
+      .final { animation: done 4s steps(1, end) infinite }
+      .hand { animation: tick 3s steps(24) infinite; transform-origin: 43px 148px }
+      .moon { animation: glow 4s ease-in-out infinite }
+      .glint { opacity: 1; animation: scan 4s linear infinite }
+      .ray { opacity: 1; animation: travel 4s linear infinite }
+      .spark { animation: spark 4s ease-in-out infinite }
+      .arrival { animation: arrival 4s ease-in-out infinite }
     }
-    @keyframes check { 0%,100% { opacity: 1 } 62% { opacity: 0 } }
-    @keyframes change { 0%,100% { opacity: 0 } 62% { opacity: 1 } }
+    @keyframes check { 0%, 100% { opacity: 1 } 33.75% { opacity: 0 } }
+    @keyframes change { 0%, 100% { opacity: 0 } 33.75% { opacity: 1 } }
+    @keyframes route { 0%, 80%, 100% { opacity: 0 } 33.75% { opacity: 1 } }
+    @keyframes done { 0%, 100% { opacity: 0 } 80% { opacity: 1 } }
     @keyframes tick { to { transform: rotate(360deg) } }
-    @keyframes glow { 0%,100% { opacity: 1 } 50% { opacity: .72 } }
+    @keyframes glow { 0%, 33.75%, 100% { opacity: 1 } 16% { opacity: .75 } }
+    @keyframes scan { 0% { transform: translateX(0) } 19%, 100% { transform: translateX(446px) } }
+    @keyframes travel {
+      0%, 33.75%, 72.5% { transform: translateX(0) }
+      52%, 72.49%, 91%, 100% { transform: translateX(211px) }
+    }
+    @keyframes spark { 0%, 33.75%, 72.5% { fill: #bafff4 } 40%, 72.49%, 79%, 100% { fill: #bb9af7 } }
+    @keyframes arrival { 0%, 44%, 55%, 82%, 94%, 100% { fill: #7dcfff } 49%, 88% { fill: #edfffd } }
   </style>
-  <rect x="1" y="1" width="738" height="186" rx="17" fill="#16161e" stroke="#343547" stroke-width="2"/>
+  <defs>
+    <clipPath id="letters"><text x="80" y="157">checking accounts</text></clipPath>
+    <clipPath id="track"><rect x="299" y="146.5" width="121" height="3" rx="1.5"/></clipPath>
+    <linearGradient id="honey">
+      <stop stop-color="#e0af68"/><stop offset=".5" stop-color="#ffefbd"/><stop offset="1" stop-color="#e0af68"/>
+    </linearGradient>
+    <linearGradient id="light">
+      <stop stop-color="#bb9af7" stop-opacity="0"/><stop offset=".47" stop-color="#7dcfff"/>
+      <stop offset=".72" stop-color="#bafff4"/><stop offset="1" stop-color="#bafff4" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="798" height="200" rx="17" fill="#16161e" stroke="#343547" stroke-width="2"/>
   <circle cx="28" cy="27" r="7" fill="#ff605c"/>
   <circle cx="51" cy="27" r="7" fill="#ffbd44"/>
   <circle cx="74" cy="27" r="7" fill="#00ca4e"/>
-  <text class="caption check" x="370" y="33" text-anchor="middle">codex · 2 · web</text>
-  <text class="caption switch" x="370" y="33" text-anchor="middle">codex · 3 · web</text>
-  <path d="M 2 52 H738" stroke="#2a2a37"/>
+  <text class="caption check" x="400" y="33">codex · 2 · web</text>
+  <text class="caption route" x="400" y="33">codex · 2 → 3 · web</text>
+  <text class="caption final" x="400" y="33">codex · 3 · web</text>
+  <path d="M2 52 H798" stroke="#2a2a37"/>
   <g fill="#9ece6a">
-    <path class="moon" transform="translate(27 103) scale(.03 -.03)" d="M391 669 376 654 361 638 348 621 337 604 326 585 317 566 310 546 303 526 299 505 296 484 294 463V441L296 420L299 399L304 378L310 358L317 338L327 319L337 301L349 283L362 266L376 250L392 236L408 222L425 210L443 199L462 189L482 181L502 174L523 169L544 165L565 163L586 162L607 163L629 166L649 170L670 175L690 183L709 191L728 201L746 212L764 225L780 238L768 207L754 176L736 148L716 121L694 96L669 73L642 53L613 36L583 22L551 10L518 2L485 -3L452 -5L418 -4L385 1L352 9L320 20L290 34L261 51L234 71L209 94L186 118L165 145L148 174L133 204L121 235L113 268L107 301L105 335L106 368L111 401L118 434L129 466L143 497L159 526L179 553L201 579L225 602L252 622L280 640L310 655L342 668L374 677L407 682ZM655 625 673 538 760 520 673 502 655 415 637 502 550 520 637 538ZM475 826 486 771 541 760 486 749 475 694 464 749 409 760 464 771ZM855 423 868 358 933 345 868 332 855 267 842 332 777 345 842 358Z"/>
-    <text x="75" y="101">no-sleep active</text>
+    <path class="moon" transform="translate(26 108) scale(.034 -.034)" d="M391 669 376 654 361 638 348 621 337 604 326 585 317 566 310 546 303 526 299 505 296 484 294 463V441L296 420L299 399L304 378L310 358L317 338L327 319L337 301L349 283L362 266L376 250L392 236L408 222L425 210L443 199L462 189L482 181L502 174L523 169L544 165L565 163L586 162L607 163L629 166L649 170L670 175L690 183L709 191L728 201L746 212L764 225L780 238L768 207L754 176L736 148L716 121L694 96L669 73L642 53L613 36L583 22L551 10L518 2L485 -3L452 -5L418 -4L385 1L352 9L320 20L290 34L261 51L234 71L209 94L186 118L165 145L148 174L133 204L121 235L113 268L107 301L105 335L106 368L111 401L118 434L129 466L143 497L159 526L179 553L201 579L225 602L252 622L280 640L310 655L342 668L374 677L407 682ZM655 625 673 538 760 520 673 502 655 415 637 502 550 520 637 538ZM475 826 486 771 541 760 486 749 475 694 464 749 409 760 464 771ZM855 423 868 358 933 345 868 332 855 267 842 332 777 345 842 358Z"/>
+    <text x="80" y="106">no-sleep active</text>
   </g>
   <g class="check">
-    <g stroke="#e0af68" stroke-width="2.4" fill="none" stroke-linecap="round">
-      <circle cx="42" cy="137" r="10"/>
-      <path d="M42 137l-5 -3"/>
-      <path class="hand" d="M42 137v-7"/>
+    <g stroke="#e0af68" stroke-width="2.5" fill="none" stroke-linecap="round">
+      <circle cx="43" cy="148" r="11"/>
+      <path d="M43 148l-5 -3"/>
+      <path class="hand" d="M43 148v-8"/>
     </g>
-    <text x="75" y="145" fill="#e0af68">checking accounts</text>
+    <text x="80" y="157" fill="#e0af68">checking accounts</text>
+    <g clip-path="url(#letters)">
+      <rect class="glint" x="-76" y="126" width="156" height="42" fill="url(#honey)"/>
+    </g>
   </g>
   <g class="switch" fill="#7dcfff">
-    <path d="M42 124Q43 136 55 137Q43 138 42 150Q41 138 29 137Q41 136 42 124Z"/>
-    <text x="75" y="145" xml:space="preserve">switching  2 → 3</text>
+    <path class="spark" fill="#bb9af7" d="M43 135Q44 147 56 148Q44 149 43 161Q42 149 30 148Q42 147 43 135Z"/>
+    <text x="80" y="157">switching</text>
+    <text x="265" y="157" fill="#bb9af7">2</text>
+    <g clip-path="url(#track)">
+      <rect x="299" y="146" width="122" height="4" fill="#5d6f90"/>
+      <rect class="ray" x="209" y="146" width="90" height="4" fill="url(#light)"/>
+    </g>
+    <path class="arrival" d="M416 146.5h10l-5.5-5.5 2-2 9 9-9 9-2-2 5.5-5.5h-10Z"/>
+    <text class="arrival" x="449" y="157" style="font-weight: 700">3</text>
   </g>
 </svg>

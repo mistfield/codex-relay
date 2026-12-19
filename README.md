@@ -1,12 +1,12 @@
 # Codex Relay
 
-[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Configuration](#configuration)
+[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Configuration](#configuration)
 
-**A Rust launcher for [Codex CLI](https://github.com/openai/codex) on macOS.** Open a project by name, find a conversation across your local profiles and see which profile is free before you start.
+**Codex Relay** is a Rust launcher for [Codex CLI](https://github.com/openai/codex) on macOS. Open a project with `codex web`. Come back with `codex web resume` to find a conversation by name and see every part across your local profiles.
 
-![A Kitty window titled codex · 2 · web. A green moon marks active sleep protection. The second line changes from checking accounts to switching 2 → 3.](docs/status.svg)
+![A highlight crosses checking accounts. The same line changes to switching with an arrow from account 2 to account 3.](docs/status.svg)
 
-The window title shows the profile and project. The second line shows `checking accounts` during a check, `in queue` while waiting and `switching  2 → 3` during a switch. When Codex opens, the status disappears and your scrollback stays intact.
+An arrow from the old account to the new one replaces the status line. In Kitty, both account numbers stay in the window title for about three seconds while you work in Codex. The title then settles on the active account and project, `codex · 3 · web`.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ source "$HOME/.local/bin/codex-relay.zsh"
 codex --demo
 ```
 
-The four-second demo runs offline. It previews the check, a sample countdown and a switch. In Kitty the title changes from `codex · 2 · web` to `codex · 3 · web`. The demo leaves your accounts and power settings alone.
+`codex --demo` previews a check and a switch in four seconds. Run `codex --demo queue` to include a sample countdown. Both demos run offline and leave your accounts and power settings alone.
 
 For your first sign-in, run `command codex login`. If you already use Codex, try `codex acc ls`. Add this line to `~/.zshrc` to enable Relay in new tabs.
 
@@ -48,6 +48,7 @@ The installer copies one binary and the shell function to `~/.local/lib/codex-re
 | Check sign-in without restarting the server | `codex acc login work status` |
 | Archive an idle profile and its local history | `codex acc rm work` |
 | Check sleep protection | `codex nosleep status` |
+| Preview a switch without launching Codex | `codex --demo` or `codex --demo queue` |
 | Show help or the Relay version | `codex acc help` or `codex --relay-version` |
 
 ### Add a profile
@@ -60,6 +61,10 @@ To remove a profile from rotation, close its windows and run `codex acc rm work`
 
 ### Find a conversation
 
+In this example, `Night Train` started on account 2 and continued on accounts 4 and 3. Run `codex web resume "Night Train"` to open the latest part. Use `"Night Train #2"` to return to the second one.
+
+![The codex web resume picker has Night Train #3 selected on account 3. The footer shows accounts 2 → 4 → 3.](docs/resume.svg)
+
 Press `/` in `codex resume` and enter part of a title, ID or profile name. Press `Enter` to apply the filter. Use `↑` and `↓` to select a row, then `Enter` to open it. `OPEN` marks a conversation in another window. A `↳` marks a continuation.
 
 Each chain starts at `#1`. Three switches that create new chats take you to `#4`. Reopening the same chat keeps its number. The detail area shows the sequence of accounts. A missing account appears as `…` when its place is known. An account filter still shows the original part numbers.
@@ -70,11 +75,15 @@ The picker reads local history. Relay checks availability only after you choose 
 
 ### Name new chats
 
-Set `"english_titles": true` in Relay's configuration to ask Codex for a specific English title once it understands the first task. The hint uses the current interactive chat and leaves the language of replies alone. Relay skips this hint for an explicit Codex config profile or existing developer instructions. The generated title depends on the model and the availability of the title tool.
+Set `"english_titles": true` in [Relay’s configuration](#configuration) to ask Codex for a specific English title once it understands the first task. The hint uses the current interactive chat and leaves the language of replies alone. Relay skips this hint for an explicit Codex config profile or existing developer instructions. The generated title depends on the model and the availability of the title tool.
 
 For an exact title, start with `codex web --title "Night Train"`. Relay saves the name locally after the first message and asks the local Codex app server to set `Night Train #1`. With English titles enabled, Relay carries a known name to the next profile and sets the next number directly. If the topic is still unknown, the continuation prompt asks Codex to name the chat from the history. A failed native rename leaves the conversation available in Relay.
 
-### While you wait
+### What happens during a switch
+
+With `share_history` enabled, Relay checks available accounts as soon as Codex reports a usage limit. Once it finds a destination, `checking accounts` gives way to `switching  2 ───────→ 3`. Both numbers are visible from the first frame. Relay checks profiles and prepares the history during the existing grace period. The animation adds no extra wait.
+
+A fast `resume` in Kitty can show the switch in the title alone. When no profile is available, the queue stays visible during repeat checks.
 
 ```text
 ☾  no-sleep active
@@ -100,10 +109,11 @@ Email addresses appear in the accounts tab and details. Piping `codex acc ls` pr
 
 ## Configuration
 
-Create `~/.config/codex-relay/config.json` if you want shortcuts. Replace the example paths with your own.
+To set project shortcuts and enable English chat titles, create `~/.config/codex-relay/config.json`. Replace the example paths with your own.
 
 ```json
 {
+  "english_titles": true,
   "projects": {
     "web": "~/Projects/website",
     "api": "~/Projects/service"
@@ -111,7 +121,7 @@ Create `~/.config/codex-relay/config.json` if you want shortcuts. Replace the ex
 }
 ```
 
-Now `codex web` opens the website from any folder. `codex 2 api resume` shows API conversations for profile 2. Pick names that differ from your commands and profiles.
+Now `codex web` opens the website from any folder. `codex 2 api resume` shows API conversations for profile 2. Pick names that differ from your commands and profiles. To continue on another profile, enable `share_history` separately.
 
 All switches in the [example configuration](examples/config.example.json) start off.
 
@@ -156,7 +166,7 @@ Arrange windows yourself. Relay leaves their positions and Spaces alone. Upgradi
 <details>
 <summary><strong>Match the Kitty preview</strong></summary>
 
-Install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf) in `~/Library/Fonts`, add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty. Try `codex --demo`. Without the font Relay uses Unicode symbols.
+Install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf) in `~/Library/Fonts`, add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty. Try `codex --demo`. Without the font Relay uses Unicode symbols. The color effect works in Kitty and terminals with `COLORTERM=truecolor` or `24bit`. Relay skips the temporary title inside tmux and GNU Screen.
 
 `CODEX_HUD_FONT=0` forces the Unicode fallback. `NO_COLOR=1` disables colors. With `--no-alt-screen` Relay updates a single line in place. The moon appears when sleep protection is active.
 
@@ -181,7 +191,7 @@ git pull --ff-only
 ./install.sh check
 ```
 
-New launches use the update immediately. Running windows keep the previous version and may still show `checking accounts` throughout a wait. Try `codex --demo` in another tab without interrupting them. In 1.1.0 the limits command is `codex acc ls`.
+New launches use the update immediately. Running windows keep the previous version. Check with `codex --relay-version` and try `codex --demo` in another tab.
 
 To uninstall, turn off any manual protection with `codex nosleep off`, remove the `source` line from `~/.zshrc`, then run `./install.sh uninstall`. Open a fresh tab. Profiles and conversations remain on disk.
 
