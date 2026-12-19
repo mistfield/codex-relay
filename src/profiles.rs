@@ -189,7 +189,8 @@ const HELP: &str = "Codex Relay
   codex resume \"Name\"      Open the latest chat in a named chain
   codex 2                  Start with account 2
   codex <project>          Start in a configured project folder
-  codex --demo             Preview the terminal status offline
+  codex --demo             Preview a switch offline
+  codex --demo queue       Include the wait for an available account
   codex --relay-version    Show the installed Relay version
 
 A ready account is selected automatically. If none is ready, press y to wait

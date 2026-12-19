@@ -115,6 +115,7 @@ fn a_closed_output_pipe_exits_cleanly() {
         &["acc", "ls"],
         &["nosleep", "status"],
         &["--demo"],
+        &["--demo", "queue"],
         &["--relay-version"],
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -553,4 +554,19 @@ fn archive_rejects_redirected_daemon_directory() {
     assert!(l.run(&["acc", "rm", "-f", "2"], 1).contains("Profile kept"));
     assert!(l.profile(2).exists() && l.profile(3).exists());
     assert!(l.activity("launches").is_empty());
+}
+
+#[test]
+fn demo_modes_are_offline_even_with_redirected_output_or_a_typo() {
+    let l = Lab::new();
+    l.put(SETTINGS, "invalid");
+    let quick = l.run(&["--demo"], 0);
+    let full = l.run(&["--demo", "queue"], 0);
+    for text in [&quick, &full] {
+        assert!(text.contains("checking accounts") && text.contains("switching  2 → 3"));
+        assert!(!text.contains('\x1b'));
+    }
+    assert!(!quick.contains("in queue") && full.contains("in queue"));
+    assert!(l.run(&["--demo", "wrong"], 2).contains("--demo [queue]"));
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }

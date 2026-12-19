@@ -17,8 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, IsTerminal},
     path::Path,
-    sync::{atomic::AtomicBool, mpsc},
-    thread,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -104,36 +103,6 @@ fn inspect(
         }
     }
     rows
-}
-
-fn checking<T: Send>(hud: &mut Status, run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    if !hud.enabled {
-        return run();
-    }
-    // Skip the flash for very fast commands, continue an already-visible frame.
-    let mut delay = if hud.visible() {
-        hud.checking();
-        TICK
-    } else {
-        Duration::from_millis(150)
-    };
-    thread::scope(|scope| -> Result<T> {
-        let (tx, rx) = mpsc::channel();
-        scope.spawn(move || {
-            let _ = tx.send(run());
-        });
-        loop {
-            match rx.recv_timeout(delay) {
-                Ok(result) => return result,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    runtime::check()?;
-                    hud.checking();
-                    delay = TICK;
-                }
-                Err(_) => anyhow::bail!("Account check interrupted."),
-            }
-        }
-    })
 }
 
 fn consent(hud: &mut Status, pin: &str) -> Result<bool> {
@@ -260,7 +229,7 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             .filter(|(_, end)| **end > ts)
             .map(|(k, _)| k.clone())
             .collect();
-        let (rows, external) = checking(hud, || {
+        let (rows, external) = hud.during(|| {
             let before = activity::entries(&app.locks, false);
             check_open(&req, &before)?;
             let mut omit = excluded.clone();

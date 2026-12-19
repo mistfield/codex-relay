@@ -52,15 +52,16 @@ fn run() -> Result<i32> {
         _ => {}
     }
     let mut local = args::Local::parse(&mut args)?;
-    if let [action] = args.as_slice() {
-        match action.as_str() {
-            "--demo" => return ui::status::demo(),
-            "--relay-version" => {
-                writeln!(io::stdout(), "codex-relay {}", env!("CARGO_PKG_VERSION"))?;
-                return Ok(0);
-            }
-            _ => {}
-        }
+    if args.first().is_some_and(|a| a == "--demo") {
+        return match &args[1..] {
+            [] => ui::status::demo(false),
+            [mode] if mode == "queue" => ui::status::demo(true),
+            _ => invalid!("Usage: codex --demo [queue]"),
+        };
+    }
+    if args == ["--relay-version"] {
+        writeln!(io::stdout(), "codex-relay {}", env!("CARGO_PKG_VERSION"))?;
+        return Ok(0);
     }
     if args.first().is_some_and(|a| a == "nosleep") {
         return power::manage(&local.base, &args[1..]);

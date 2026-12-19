@@ -191,7 +191,7 @@ fn every_switch_uses_a_single_temporary_screen() {
     l.shared();
     l.limited(1, SID1);
     l.limited(2, SID2);
-    let out = Pty::start(active(&l, &["web"]).env("PROBE_DELAY", "0.21")).finish(0);
+    let out = Pty::start(active(&l, &["web"]).env("PROBE_DELAY", "0.36")).finish(0);
     for value in [
         AWAKE,
         CHECK,
@@ -245,7 +245,8 @@ fn repeated_queue_cycles_keep_the_same_hud() {
         .unwrap()
         .0;
     assert_eq!(wait.matches(ENTER).count(), 2);
-    assert!(wait.matches(CHECK).count() >= 4);
+    let (before, queued) = wait.split_once("in queue").unwrap();
+    assert!(before.contains(CHECK) && !queued.contains(CHECK));
     assert!(wait.contains("in queue · waiting for a free account"));
     assert!(wait.contains(AWAKE) && wait.contains("switching  1 → 2"));
     for s in [
@@ -388,7 +389,7 @@ fn no_alt_screen_is_a_single_inline_status() {
 #[test]
 fn no_sleep_off_never_shows_the_active_label() {
     let l = Lab::new();
-    let out = Pty::start(l.cmd(&[]).env("PROBE_DELAY", "0.28")).finish(0);
+    let out = Pty::start(l.cmd(&[]).env("PROBE_DELAY", "0.36")).finish(0);
     assert!(out.contains(CHECK) && !out.contains(AWAKE));
 }
 #[test]
@@ -540,8 +541,9 @@ fn preview_never_reads_settings_or_starts_the_client() {
     let l = Lab::new();
     l.put(SETTINGS, "invalid");
     let mut p = Pty::start(
-        l.cmd(&["--demo"])
+        l.cmd(&["--demo", "queue"])
             .env_remove("NO_COLOR")
+            .env_remove("COLORTERM")
             .env("CODEX_HUD_FONT", "1"),
     );
     let first = p.until(CHECK);
@@ -561,9 +563,9 @@ fn kitty_preview_follows_the_switch_and_restores_the_title() {
     let check = p.until(CHECK);
     assert!(check.contains("\x1b[22;0t\x1b]0;codex · 2 · web\x07"));
     let switched = p.until("switching  2 → 3");
-    assert!(switched.contains("\x1b]0;codex · 3 · web\x07"));
+    assert!(switched.contains("\x1b]0;codex · 2 → 3 · web\x07"));
     p.resize(12, 2);
-    let small = p.until("switching");
+    let small = p.until("2 → 3");
     assert!(small.contains("no-sleep") && !small.contains('…'));
     p.resize(1, 1);
     p.until("\x1b[H\x1b[K\x1b[J");
@@ -573,6 +575,7 @@ fn kitty_preview_follows_the_switch_and_restores_the_title() {
     assert_eq!(out.matches(ENTER).count(), 1);
     assert_eq!(out.matches(EXIT).count(), 1);
     assert!(out.ends_with("\x1b[23;0t"));
+    assert!(out.contains("\x1b]0;codex · 3 · web\x07") && !out.contains("in queue"));
     assert!(!out.contains(['\r', '\n']));
 }
 
@@ -674,4 +677,68 @@ fn picker_search_by_number_and_id_excludes_other_parts_and_old_title_references(
         p.finish(0);
         assert_eq!(l.argv("1")[2], SID1);
     }
+}
+
+#[test]
+fn kitty_handoff_keeps_the_route_in_the_title_while_the_client_runs() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "Night Train", &l.web);
+    let mut p = Pty::start(
+        active(&l, &["2", "web", "resume", SID1])
+            .env("PROBE_DELAY", "0.45")
+            .env("TERM", "xterm-kitty")
+            .env("HOLD", "yes"),
+    );
+    let before = p.until("CLIENT 2");
+    assert!(before.contains("\x1b]0;codex · 1 → 2 · web\x07"));
+    assert!(before.contains(CHECK));
+    assert!(!before.contains("switching") && !before.contains("codex · 2 · web"));
+    let after = p.until("\x1b]0;codex · 2 · web\x07");
+    assert!(!after.contains(ENTER) && !after.contains("\x1b[H"));
+    l.put("release", "");
+    let out = p.finish(0);
+    assert_eq!(out.matches("codex · 2 · web").count(), 1);
+    assert!(!out.contains("\x1b[38;2;"));
+    assert!(out.ends_with("codex · 2 · web\x07"));
+}
+
+#[test]
+fn animated_handoff_uses_the_grace_and_does_not_repaint_the_client() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    let out = Pty::start(
+        active(&l, &["web"])
+            .env("TERM", "xterm-kitty")
+            .env_remove("NO_COLOR")
+            .env("CODEX_RELAY_GRACE_SEC", "1.2"),
+    )
+    .finish(0);
+    let (_, handoff) = out.split_once("CLIENT 1").unwrap();
+    let (screen, after) = handoff.split_once("CLIENT 2").unwrap();
+    assert!(screen.contains("\x1b[38;2;") && screen.contains("\x1b[1m2\x1b[0m"));
+    let plain = regex::Regex::new(r"\x1b\[[0-9;]*m")
+        .unwrap()
+        .replace_all(screen, "");
+    let (check, switching) = plain.split_once("switching  1 ───────→ 2").unwrap();
+    assert!(check.contains(CHECK) && !switching.contains(CHECK));
+    assert!(switching.contains("switching  1 ───────→ 2"));
+    assert_eq!(screen.matches(AWAKE).count(), 1);
+    assert_eq!(screen.matches("codex · 1 → 2 · web").count(), 1);
+    assert!(check.contains("codex · 1 → 2 · web"));
+    assert!(!after.contains("switching") && !after.contains("\x1b[38;2;"));
+    assert_eq!(out.matches(ENTER).count(), out.matches(EXIT).count());
+}
+
+#[test]
+fn rejected_destination_is_the_next_source_in_the_title_only() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    l.emit(2, SID2, &[meta(SID2, &l.web), denial()]);
+    let out = Pty::start(active(&l, &["web"]).env("TERM", "xterm-kitty")).finish(0);
+    assert!(out.contains("codex · 1 → 2 · web") && out.contains("codex · 2 → 3 · web"));
+    assert!(!out.contains("codex · 1 → 3 · web"));
+    assert!(l.argv("3").last().unwrap().contains(SID1));
 }

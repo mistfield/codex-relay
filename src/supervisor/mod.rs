@@ -68,6 +68,7 @@ impl Launch<'_> {
     ) -> Result<ClientExit> {
         self.profile.link_config(self.app)?;
         let source = self.source.map(|r| r.id.as_str());
+        hud.finish_grace()?;
         let mut watch = Watch::begin(
             self.profile,
             self.cwd,
@@ -79,7 +80,7 @@ impl Launch<'_> {
         let mut cmd = Command::new(&self.app.binary);
         self.profile.configure(&mut cmd);
         cmd.args(argv).current_dir(self.cwd);
-        hud.before_client()?;
+        hud.before_client(&self.profile.name);
         runtime::check()?;
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
@@ -88,6 +89,7 @@ impl Launch<'_> {
         let mut watching = true;
         loop {
             let finished = child.try_wait()?.is_some();
+            hud.settle_title(finished);
             if runtime::signal() != 0 {
                 if !finished {
                     runtime::terminate(&mut child, Duration::from_secs(3));
@@ -126,6 +128,7 @@ impl Launch<'_> {
             }
         }
         let code = runtime::code(child.wait()?);
+        hud.settle_title(true);
         drop(saved);
         if (interrupted || hit && code != 0) && hud.enabled {
             ui::err(ui::RESET);
@@ -158,7 +161,6 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         .map(|item| item.cwd.clone())
         .or_else(|| cli.cd.clone())
         .unwrap_or(local.folder);
-    let project = ui::clean(&app.config.label(&cwd));
     let mut pin = local.pin;
     if let Some(owner) = &source
         && !app.config.share_history
@@ -174,15 +176,20 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     // whether this was the last client using automatically managed sleep.
     let mut protection = power::Session::new(&app.locks);
     let lease = Lease::new(&app.locks);
-    let mut hud = Status::new(interactive, cli.keys.contains("--no-alt-screen"));
+    let mut hud = Status::new(
+        interactive,
+        cli.keys.contains("--no-alt-screen"),
+        app.config.label(&cwd),
+    );
     let mut exhausted = HashMap::new();
-    let mut started = false;
+    let mut previous: Option<String> = None;
     let mut pending = cli.requests.first().map_or("", String::as_str);
     let mut images = cli.image_flags.as_slice();
+    if hud.enabled {
+        hud.awake = power::active();
+    }
     loop {
-        if hud.enabled {
-            hud.awake = power::active();
-        }
+        let started = previous.is_some();
         let preferred = source.as_ref().map_or("", |r| r.account.as_str());
         let request = Request {
             cwd: &cwd,
@@ -197,14 +204,16 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         };
         let profile = &chosen.profile;
         let name = profile.name.as_str();
+        // A profile can hit its limit before it records a prompt. Show the
+        // actual switch even when the history still comes from an earlier chat.
+        let from = previous.as_deref().unwrap_or(preferred);
         let native = !started && source.is_some() && preferred == name;
-        let naming = naming::Plan::choose(app, cli, source.as_ref(), native);
-        let argv = match &source {
-            None => cli.argv.clone(),
-            Some(item) if native => cli.native_resume(&item.id),
-            Some(item) => {
-                cli.check_transfer()?;
-                hud.switching(preferred, name);
+        let plan = || naming::Plan::choose(app, cli, source.as_ref(), native);
+        let (argv, naming) = if let Some(item) = source.as_ref().filter(|_| !native) {
+            cli.check_transfer()?;
+            hud.switching(from, name);
+            let (prompt, naming) = hud.during(|| {
+                let naming = plan();
                 let prompt = history::prompt(
                     app,
                     item,
@@ -213,28 +222,33 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
                     started,
                     naming.suggestion(),
                 )?;
-                if !io::stderr().is_terminal() {
-                    eprintln!("New chat from local history  ·  account {preferred} → {name}");
-                }
-                let mut flags = cli.flags.clone();
-                flags.extend_from_slice(images);
-                if !images.is_empty() {
-                    // --image accepts multiple paths. Terminate its values
-                    // before passing the generated prompt as a positional.
-                    flags.push("--".into());
-                }
-                flags.push(prompt);
-                flags
+                Ok((prompt, naming))
+            })?;
+            if !io::stderr().is_terminal() {
+                eprintln!("New chat from local history  ·  account {preferred} → {name}");
             }
+            let mut flags = cli.flags.clone();
+            flags.extend_from_slice(images);
+            if !images.is_empty() {
+                // --image accepts multiple paths. Terminate its values
+                // before passing the generated prompt as a positional.
+                flags.push("--".into());
+            }
+            flags.push(prompt);
+            (flags, naming)
+        } else {
+            let argv = match &source {
+                Some(item) => cli.native_resume(&item.id),
+                None => cli.argv.clone(),
+            };
+            (argv, plan())
         };
         if !started && auto {
             protection.start(&mut hud);
             if source.is_some() && !native && !hud.visible() {
-                hud.switching(preferred, name);
+                hud.switching(from, name);
             }
         }
-        ui::title(&format!("codex · {name} · {project}"));
-        hud.launch();
         let client = Launch {
             app,
             lease: &lease,
@@ -265,23 +279,14 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         if !result.missing_request || native || source.is_none() {
             source = Some(saved);
         }
-        started = true;
+        previous = Some(name.to_owned());
         let reset = chosen.primary.and_then(|w| w.reset()).unwrap_or(0.);
         exhausted.insert(name.to_owned(), reset.max(now() + 120.));
         if hud.enabled {
             hud.awake = power::active();
-            hud.checking();
         } else if !io::stderr().is_terminal() {
             eprintln!("Usage limit on account {name}. Conversation saved.");
         }
-        let until = Instant::now() + runtime::env_secs("CODEX_RELAY_GRACE_SEC", 2.);
-        while Instant::now() < until {
-            hud.checking();
-            runtime::pause(
-                until
-                    .saturating_duration_since(Instant::now())
-                    .min(ui::status::TICK),
-            )?;
-        }
+        hud.after_limit(runtime::env_secs("CODEX_RELAY_GRACE_SEC", 2.));
     }
 }
