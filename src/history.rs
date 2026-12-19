@@ -241,7 +241,7 @@ fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool
             warning = "В ссылках на предыдущие сессии найден цикл. Каждая сессия включена только один раз.\n\n".into();
             break;
         }
-        let Some(older) = sessions::list(&catalog, Some(&item.cwd), "", Some(&link.id))
+        let Some(older) = sessions::list(&catalog, Some(&item.cwd), Some(&link.id))
             .into_iter()
             .find(|r| r.cwd == item.cwd)
         else {
@@ -304,6 +304,7 @@ pub fn prompt(
     request: &str,
     has_images: bool,
     interrupted: bool,
+    suggest_part: Option<usize>,
 ) -> Result<String> {
     ensure!(
         app.config.share_history,
@@ -333,6 +334,11 @@ pub fn prompt(
     message += " Если вывод обрезан, дочитай пропущенное.";
     if interrupted {
         message += " Предыдущая сессия прервалась из-за лимита.";
+    }
+    if let Some(part) = suggest_part {
+        message += &format!(
+            " После чтения истории, если доступен инструмент Codex TUI set_thread_title, один раз назови только этот чат по сути работы. Выбери короткое английское название с именем проекта, ролика или задачи и добавь в конце « #{part}». Не используй ID или слова о продолжении сессии. Язык общения оставь прежним."
+        );
     }
     message += "\nВосстанови цель, ограничения и принятые решения. Учитывай последние уточнения пользователя в первую очередь. Сверь файлы, нужные вложения и состояние операций. Лог используй только для проверки недостающих фактов. Продолжи с незавершённого шага, не повторяй выполненное. Если задача уже решена, сообщи результат.";
     if !request.is_empty() {

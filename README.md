@@ -35,10 +35,12 @@ The installer copies one binary and the shell function to `~/.local/lib/codex-re
 | What you want to do | Command |
 | --- | --- |
 | Start in this folder with an available profile | `codex` |
+| Give a new chat a name up front | `codex --title "Night Train"` |
 | Browse conversations for this folder and its subfolders | `codex resume` |
 | Continue the most recent one | `codex resume --last` |
 | Search all projects | `codex resume --all` |
-| Open a conversation by ID or exact title | `codex resume "Fix the build"` |
+| Open the latest chat in a chain | `codex resume "Night Train"` |
+| Open a particular part by ID or numbered title | `codex resume "Night Train #2"` |
 | See limits and open windows | `codex acc ls` |
 | Create a local profile and sign in through Chrome Incognito | `codex acc add work` |
 | Choose a profile for launch | `codex work` or `codex 2` |
@@ -60,7 +62,17 @@ To remove a profile from rotation, close its windows and run `codex acc rm work`
 
 Press `/` in `codex resume` and enter part of a title, ID or profile name. Press `Enter` to apply the filter. Use `↑` and `↓` to select a row, then `Enter` to open it. `OPEN` marks a conversation in another window. A `↳` marks a continuation.
 
+Each chain starts at `#1`. Three switches that create new chats take you to `#4`. Reopening the same chat keeps its number. The detail area shows the sequence of accounts. A missing account appears as `…` when its place is known. An account filter still shows the original part numbers.
+
+Press `n` on any part, type a name without the number and press `Enter`. The name applies to the whole chain in Relay. Press `Esc` to cancel. To remove a local name, press `n`, then `Enter` with an empty field. Original Codex titles remain searchable. A name shared by separate chains requires a choice in the menu.
+
 The picker reads local history. Relay checks availability only after you choose a conversation. If every eligible profile is busy or at its limit, press `y` to wait or `Enter` to leave. `Ctrl+C` cancels a queued launch.
+
+### Name new chats
+
+Set `"english_titles": true` in Relay's configuration to ask Codex for a specific English title once it understands the first task. The hint uses the current interactive chat and leaves the language of replies alone. Relay skips this hint for an explicit Codex config profile or existing developer instructions. The generated title depends on the model and the availability of the title tool.
+
+For an exact title, start with `codex web --title "Night Train"`. Relay saves the name locally after the first message and asks the local Codex app server to set `Night Train #1`. With English titles enabled, Relay carries a known name to the next profile and sets the next number directly. If the topic is still unknown, the continuation prompt asks Codex to name the chat from the history. A failed native rename leaves the conversation available in Relay.
 
 ### While you wait
 
@@ -106,6 +118,7 @@ All switches in the [example configuration](examples/config.example.json) start 
 | Setting | What it enables |
 | --- | --- |
 | `share_history` | Continue a conversation in a new chat on another profile |
+| `english_titles` | Ask for an English topic on a new chat and name continuations automatically |
 | `share_config` | Link `~/.codex/config.toml` for profiles that have no config of their own |
 | `auto_no_sleep` | Manage sleep protection while Relay is running |
 | `sandbox`, `approval` | Optional defaults for `--sandbox` and `--ask-for-approval` |
@@ -152,7 +165,7 @@ Install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf) in `~/Library/Fonts`, add the [s
 <details>
 <summary><strong>Where does my data live?</strong></summary>
 
-Profile `1` uses `~/.codex`. Additional profiles live in `~/.codex-accounts`. Profile `2` uses subfolder `1`, and `work` uses `work`. Relay keeps reservations in `.relay-locks`, local usage hints in `.relay-cache`, continuation notes in `.relay-history` and archived profiles in `.archive`. Keep these directories private.
+Profile `1` uses `~/.codex`. Additional profiles live in `~/.codex-accounts`. Profile `2` uses subfolder `1`, and `work` uses `work`. Relay keeps reservations in `.relay-locks`, local usage hints in `.relay-cache`, continuation notes in `.relay-history`, names and part numbers in `.relay-titles` and archived profiles in `.archive`. Keep these directories private.
 
 Codex handles sign-in and usage checks. Relay stores no email addresses in the usage cache. Turning off `share_config` stops new links from being created. Existing links stay in place.
 

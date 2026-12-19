@@ -140,6 +140,7 @@ const PICKER: &[&str] = &["--last", "--all", "--include-non-interactive"];
 #[derive(Default, Debug)]
 pub struct Client {
     pub argv: Vec<String>,
+    pub title: Option<String>,
     pub command: String,
     pub keys: HashSet<String>,
     pub cd: Option<PathBuf>,
@@ -177,6 +178,20 @@ impl Client {
                     inline = Some(&arg[2..]);
                 }
                 let fresh = c.keys.insert(key.to_owned());
+                if key == "--title" && matches!(c.command.as_str(), "" | "resume") {
+                    let Some(name) = inline.or_else(|| iter.next().map(String::as_str)) else {
+                        invalid!("Use --title \"Project name\" to name a new chat.")
+                    };
+                    if !fresh
+                        || name.trim().is_empty()
+                        || name.chars().count() > 100
+                        || crate::ui::clean(name) != name
+                    {
+                        invalid!("Give the new chat one title of 1 to 100 characters.")
+                    }
+                    c.title = Some(name.split_whitespace().collect::<Vec<_>>().join(" "));
+                    continue;
+                }
                 if matches!(key, "-h" | "--help" | "-V" | "--version") {
                     c.passthrough = true;
                 }
@@ -243,6 +258,11 @@ impl Client {
             c.argv.push(arg.clone());
         }
         c.passthrough |= config::admin(&c.command);
+        if c.title.is_some() && (!c.command.is_empty() || c.remote() || c.passthrough) {
+            invalid!(
+                "Use --title for a new local chat. In the resume menu press n to rename a chain."
+            )
+        }
         if c.command == "resume" {
             let mut values = positional.into_iter();
             if !c.keys.contains("--last") {

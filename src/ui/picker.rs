@@ -17,6 +17,7 @@ struct Picker {
     index: usize,
     query: String,
     search: bool,
+    naming: Option<String>,
     note: String,
     open: HashSet<String>,
 }
@@ -27,12 +28,34 @@ fn clock(row: &Conversation) -> DateTime<Local> {
 }
 impl Picker {
     fn filter<'a>(&mut self, items: &'a [Conversation]) -> Vec<&'a Conversation> {
-        let q = self.query.to_lowercase();
+        let q = self.query.trim().to_lowercase();
+        // Older generated titles often include the previous chat's ID.
+        // A pasted ID must select its owner, not the continuation.
+        let id = q.len() >= 6
+            && q.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+            && items.iter().any(|r| r.id.contains(&q));
+        let part = q
+            .rsplit_once('#')
+            .filter(|(s, _)| s.is_empty() || s.ends_with(' '))
+            .and_then(|(_, n)| n.parse::<usize>().ok());
         let rows: Vec<_> = items
             .iter()
             .filter(|r| {
+                if id {
+                    return r.id.contains(&q);
+                }
+                if let Some(n) = part
+                    && r.chain.part != n
+                {
+                    return r.chain.name.to_lowercase().contains(&q);
+                }
                 q.is_empty()
+                    || r.chain.display().to_lowercase().contains(&q)
                     || r.title.to_lowercase().contains(&q)
+                    || r.chain
+                        .aliases
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&q))
                     || r.id.contains(&q)
                     || r.account.to_lowercase().contains(&q)
             })
@@ -73,12 +96,30 @@ impl Picker {
                 if self.search { "_" } else { "" }
             )));
         }
-        let help = if self.search {
+        let help = if let Some(name) = &self.naming {
+            let prefix = if width >= 50 {
+                "Name entire chain  "
+            } else {
+                "Name  "
+            };
+            // Keep the cursor and end of the input visible in narrow panes.
+            let mut visible = name.as_str();
+            let room = width.saturating_sub(prefix.width() + 1);
+            while visible.width() > room && !visible.is_empty() {
+                visible = &visible[visible.chars().next().unwrap().len_utf8()..];
+            }
+            out.push(fit(&format!("{prefix}{visible}_")));
+            if name.trim().is_empty() && selected.is_some_and(|r| r.chain.custom) {
+                "Enter restore original  Esc cancel"
+            } else {
+                "Enter save  Esc cancel"
+            }
+        } else if self.search {
             "Enter apply  Esc clear"
-        } else if width >= 50 {
-            "↑↓ choose  Enter resume  / search  r refresh  q quit"
+        } else if width >= 63 {
+            "↑↓ choose  Enter resume  / search  n rename  r refresh  q quit"
         } else {
-            "↑↓  Enter  / search  r  q quit"
+            "↑↓  Enter  / search  n name  r  q"
         };
         let wide = width >= 58;
         let mut detail = vec![];
@@ -86,25 +127,27 @@ impl Picker {
             && let Some(row) = selected
         {
             let day = clock(row).format("%Y-%m-%d %H:%M").to_string();
-            let mut meta = format!("Acc {}  ·  {day}  ·  {}", row.account, &row.id[..8]);
+            let mut meta = format!("Acc {}  ·  {day}  ·  {}", row.account, &row.id[..13]);
+            meta += &format!("  ·  Chat {} of {}", row.chain.part, row.chain.last);
             if self.all {
                 meta += &format!("  ·  {}", clean(&row.cwd.to_string_lossy()));
-            }
-            if row.parent.is_some() {
-                meta += "  ·  continued";
             }
             if self.open.contains(&row.id) {
                 meta = format!("OPEN  ·  {meta}");
             }
             detail.extend([String::new(), fit(&meta)]);
             if height >= 13 {
-                let text = fit(&row.title);
+                let mut title = row.chain.display();
+                if row.chain.last > 1 && title.width() + 20 <= width {
+                    title += &format!("  ·  Accounts  {}", row.chain.accounts);
+                }
+                let text = fit(&title);
                 if height >= 15
-                    && row.title.width() > width
+                    && title.width() > width
                     && let Some(start) = text.strip_suffix('…')
                 {
                     detail.push(start.into());
-                    detail.push(fit(row.title[start.len()..].trim_start()));
+                    detail.push(fit(title[start.len()..].trim_start()));
                 } else {
                     detail.push(text);
                 }
@@ -156,7 +199,14 @@ impl Picker {
             if row.parent.is_some() {
                 line += "↳ ";
             }
-            line = fit(&(line + &row.title));
+            let number = format!(" #{}", row.chain.part);
+            let room = width.saturating_sub(line.width() + number.width());
+            if room < 4 {
+                line = if i == self.index { "> " } else { "  " }.into();
+            }
+            let room = width.saturating_sub(line.width() + number.width());
+            line.push_str(&clip(&row.chain.name, room));
+            line = fit(&(line + &number));
             if i == self.index {
                 line += &" ".repeat(width.saturating_sub(line.width()));
                 line = paint(&line, 7);
@@ -235,6 +285,38 @@ pub fn pick(
         if key == Key::Cancel {
             return Ok(None);
         }
+        if let Some(name) = &mut picker.naming {
+            match key {
+                Key::Esc => picker.naming = None,
+                Key::Back => {
+                    name.pop();
+                }
+                Key::Char(c) if name.chars().count() < 100 => name.push_str(&clean(&c.to_string())),
+                Key::Enter => {
+                    let row = rows[picker.index];
+                    if name.trim().is_empty() && !row.chain.custom {
+                        picker.naming = None;
+                        continue;
+                    }
+                    if let Err(error) = row.chain.rename(&app.base, name) {
+                        picker.note = clean(&format!("Could not save name. {error}"));
+                        continue;
+                    }
+                    let id = row.id.clone();
+                    picker.naming = None;
+                    items = load()?;
+                    if let Some(next) = picker.filter(&items).iter().position(|r| r.id == id) {
+                        picker.index = next;
+                    } else {
+                        picker.query.clear();
+                        picker.index = items.iter().position(|r| r.id == id).unwrap_or(0);
+                    }
+                    picker.note = "Chain name updated in Relay.".into();
+                }
+                _ => {}
+            }
+            continue;
+        }
         if picker.search {
             picker.type_key(key);
             continue;
@@ -259,6 +341,7 @@ pub fn pick(
                     .unwrap_or(0);
             }
             _ if rows.is_empty() => {}
+            Key::Char('n') => picker.naming = Some(String::new()),
             Key::Down | Key::Char('j') => picker.index = (picker.index + 1) % n,
             Key::Up | Key::Char('k') => picker.index = (picker.index + n - 1) % n,
             Key::PageUp => picker.index = picker.index.saturating_sub(step),

@@ -61,6 +61,7 @@ pub struct Settings {
     pub auto_no_sleep: bool,
     pub share_config: bool,
     pub share_history: bool,
+    pub english_titles: bool,
     pub sandbox: String,
     pub approval: String,
 }

@@ -183,8 +183,10 @@ impl App {
 
 const HELP: &str = "Codex Relay
   codex                    Start in the current folder
+  codex --title \"Name\"     Start a new named chat
   codex resume             Browse this project's conversations
   codex resume <ID>        Open a specific conversation
+  codex resume \"Name\"      Open the latest chat in a named chain
   codex 2                  Start with account 2
   codex <project>          Start in a configured project folder
   codex --demo             Preview the terminal status offline

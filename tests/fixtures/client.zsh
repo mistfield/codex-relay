@@ -26,6 +26,14 @@ if [[ "${1:-} ${2:-}" == 'app-server --stdio' ]]; then
   while IFS= read -r line; do
     case $line in
       *'"method":"initialize"'*) print -r -- '{"id":1,"result":{}}' ;;
+      *'"method":"thread/name/set"'*)
+        print -r -- "$line" >> "$HOME/names-$id"
+        if [[ -f "$HOME/reject-name" ]]; then
+          print -r -- '{"id":2,"error":{"message":"unsupported"}}'
+        else
+          print -r -- '{"id":2,"result":{}}'
+        fi
+        exit 0 ;;
       *'"method":"account/login/start"'*)
         [[ "$line" == *'"type":"chatgpt"'* ]] || exit 3
         print -r -- "$id" >> "$HOME/signins"

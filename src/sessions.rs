@@ -1,8 +1,12 @@
-//! Read local conversation metadata without opening the full dialogue.
+//! Read local conversation metadata and recover links independently of titles.
 //! The index is a convenience. A native rollout file is the source of truth.
+mod names;
+pub use names::Chain;
+
 use crate::{
     App, activity,
     args::{Client, Local},
+    history,
     profiles::Profile,
     runtime, ui,
 };
@@ -28,7 +32,7 @@ pub fn is_id(s: &str) -> bool {
 }
 pub fn parent(text: &str) -> Option<String> {
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"(?i)^(?:продолжи (?:работу )?сесси[юи]|continue (?:the )?session)\s*({UUID})(?:[\s.(,]|$)")).unwrap()
+        Regex::new(&format!(r"(?i)^(?:\[Image #\d+(?:: [^\]\n]+)?\]\s*)*(?:продолжи (?:работу )?сесси[юи]|continue (?:the )?session)\s*({UUID})(?:[\s.(,]|$)")).unwrap()
     });
     LINK.captures(text.trim())
         .map(|m| m[1].to_ascii_lowercase())
@@ -41,6 +45,7 @@ pub struct Conversation {
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub title: String,
+    pub chain: Chain,
     pub modified: f64,
     pub parent: Option<String>,
 }
@@ -109,8 +114,8 @@ fn title(value: &Value) -> String {
         .take(500)
         .collect()
 }
-fn titles(profile: &Path) -> HashMap<String, String> {
-    let mut names = HashMap::new();
+fn titles(profile: &Path) -> HashMap<String, Vec<String>> {
+    let mut names: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(mut r) = open_log(&profile.join("session_index.jsonl")) {
         let mut buf = vec![];
         while let Ok(1..) = line(&mut r, &mut buf, 1024 * 1024) {
@@ -119,7 +124,10 @@ fn titles(profile: &Path) -> HashMap<String, String> {
             {
                 let name = title(&obj["thread_name"]);
                 if !name.is_empty() {
-                    names.insert(id.to_ascii_lowercase(), name);
+                    let versions = names.entry(id.to_ascii_lowercase()).or_default();
+                    if versions.last() != Some(&name) {
+                        versions.push(name);
+                    }
                 }
             }
         }
@@ -127,28 +135,18 @@ fn titles(profile: &Path) -> HashMap<String, String> {
     names
 }
 
-// Truncated continuation titles may omit part of the original ID. Ask the
-// system SQLite client only for the short prefix of these specific messages.
+pub fn has_title(profile: &Path, id: &str) -> bool {
+    titles(profile).contains_key(id)
+}
+
+// Native names can be abbreviated, generated in another language or edited.
+// A link belongs to the original request, never to a user's choice of name.
 fn parents(dir: &Path, items: &mut [Conversation]) {
-    let ids: Vec<_> = items
-        .iter()
-        .filter(|r| {
-            let name = r.title.to_lowercase();
-            r.parent.is_none()
-                && [
-                    "продолжи сесси",
-                    "продолжи работу сесси",
-                    "continue session",
-                    "continue the session",
-                ]
-                .iter()
-                .any(|s| name.starts_with(s))
-        })
-        .map(|r| r.id.clone())
-        .collect();
-    if ids.is_empty() {
+    if items.is_empty() {
         return;
     }
+    let mut missing: HashSet<_> = items.iter().map(|r| r.id.as_str()).collect();
+    let mut links = HashMap::new();
     let Ok(files) = fs::read_dir(dir) else { return };
     let mut dbs: Vec<_> = files
         .flatten()
@@ -165,11 +163,11 @@ fn parents(dir: &Path, items: &mut [Conversation]) {
         .collect();
     dbs.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in dbs {
-        let mut links = HashMap::new();
+        let ids: Vec<_> = missing.iter().copied().collect();
         for chunk in ids.chunks(300) {
-            // Each ID has passed is_id() and contains only hex digits and dashes.
+            // Each ID has passed is_id(). Read only enough for a wrapper and its ID.
             let sql = format!(
-                "SELECT id,substr(first_user_message,1,256) AS prefix FROM threads WHERE id IN ('{}')",
+                "SELECT id,substr(first_user_message,1,512) AS prefix FROM threads WHERE id IN ('{}')",
                 chunk.join("','")
             );
             let mut sqlite = Command::new("/usr/bin/sqlite3");
@@ -181,27 +179,49 @@ fn parents(dir: &Path, items: &mut [Conversation]) {
                 && let Ok(records) = serde_json::from_str::<Vec<Value>>(&output)
             {
                 for record in records {
-                    if let (Some(id), Some(origin)) = (
+                    if let (Some(id), Some(text)) = (
                         record["id"].as_str(),
-                        record["prefix"].as_str().and_then(parent),
-                    ) {
-                        links.insert(id.to_owned(), origin);
+                        record["prefix"].as_str().filter(|p| !p.is_empty()),
+                    ) && missing.remove(id)
+                    {
+                        links.insert(id.to_owned(), parent(text));
                     }
                 }
             }
         }
-        for row in &mut *items {
-            if let Some(link) = links.remove(&row.id) {
-                row.parent = Some(link);
-            }
-        }
-        if items
-            .iter()
-            .any(|r| r.parent.is_some() && ids.contains(&r.id))
-        {
+        if missing.is_empty() {
             break;
         }
     }
+    // An incomplete index must not sever a continuation. Read a bounded prefix
+    // only for missing rows. Never follow an arbitrary UUID found later in a chat.
+    for item in items.iter() {
+        if missing.contains(item.id.as_str())
+            && let Some(text) = first_message(&item.path)
+        {
+            links.insert(item.id.clone(), parent(&text));
+        }
+    }
+    for item in items {
+        // Only use an old full-ID title when neither source has the first
+        // message. A copied or hand-edited title cannot override real input.
+        item.parent = links
+            .remove(&item.id)
+            .unwrap_or_else(|| parent(&item.title));
+    }
+}
+
+fn first_message(path: &Path) -> Option<String> {
+    let mut log = open_log(path).ok()?.take(2 * 1024 * 1024);
+    let mut buf = vec![];
+    while line(&mut log, &mut buf, 2 * 1024 * 1024).ok()? > 0 {
+        if let Ok(record) = serde_json::from_slice::<Value>(&buf)
+            && let Some((body, _)) = history::user_input(&record)
+        {
+            return Some(body);
+        }
+    }
+    None
 }
 
 pub fn modified(m: &fs::Metadata) -> f64 {
@@ -252,7 +272,6 @@ pub fn rollouts(profile: &Path, lookup: Option<&str>, since: f64) -> Vec<(PathBu
 pub fn list(
     catalog: &[Profile],
     project: Option<&Path>,
-    pin: &str,
     lookup: Option<&str>,
 ) -> Vec<Conversation> {
     let mut rows = vec![];
@@ -260,7 +279,7 @@ pub fn list(
         let start = rows.len();
         // ID lookups only need verified metadata. Avoid rereading the entire
         // title index of every profile at each step in a long continuation.
-        let names = if lookup.is_none() {
+        let mut names = if lookup.is_none() {
             titles(&profile.dir)
         } else {
             HashMap::new()
@@ -275,7 +294,8 @@ pub fn list(
             if !matches_file(&path, &id) || project.is_some_and(|p| !cwd.starts_with(p)) {
                 continue;
             }
-            let title = names.get(&id).cloned().unwrap_or_else(|| {
+            let mut versions = names.remove(&id).unwrap_or_default();
+            let title = versions.pop().unwrap_or_else(|| {
                 if meta.is_empty() {
                     format!("Conversation {}", &id[..8])
                 } else {
@@ -288,7 +308,11 @@ pub fn list(
                 account: profile.name.clone(),
                 path,
                 modified: modified(&m),
-                parent: parent(&title),
+                parent: None,
+                chain: Chain {
+                    aliases: versions,
+                    ..Chain::default()
+                },
                 title,
             });
         }
@@ -297,37 +321,25 @@ pub fn list(
         }
     }
     rows.sort_by(|a, b| b.modified.total_cmp(&a.modified).then(a.id.cmp(&b.id)));
-    let mut latest = HashMap::new();
-    for row in &rows {
-        latest.entry(&row.id).or_insert(row);
-    }
-    let mut seen = HashSet::new();
-    let mut output = vec![];
-    for row in rows.iter().filter(|r| pin.is_empty() || r.account == pin) {
-        if !seen.insert(&row.id) {
-            continue;
-        }
-        let mut item = row.clone();
-        if let Some(parent) = &item.parent {
-            let mut origin = row;
-            let mut visited = HashSet::new();
-            while let Some(key) = &origin.parent
-                && visited.insert(&origin.id)
-                && let Some(other) = latest.get(key)
-                && other.cwd == row.cwd
-            {
-                origin = other;
-            }
-            item.title = if origin.parent.is_some() {
-                format!("Conversation {}", &parent[..8])
-            } else {
-                origin.title.clone()
-            };
-        }
-        output.push(item);
-    }
-    output
+    rows
 }
+
+pub fn browse(app: &App, project: Option<&Path>, pin: &str) -> Result<Vec<Conversation>> {
+    let mut rows = list(&app.catalog()?, project, None);
+    // A pinned account limits the displayed rows, not the search for ancestors.
+    // For duplicated logs prefer the pinned copy, otherwise the freshest one.
+    let pinned: HashSet<_> = rows
+        .iter()
+        .filter(|r| r.account == pin)
+        .map(|r| r.id.clone())
+        .collect();
+    let mut seen = HashSet::new();
+    rows.retain(|r| (!pinned.contains(&r.id) || r.account == pin) && seen.insert(r.id.clone()));
+    names::assign(&app.base, &mut rows);
+    rows.retain(|r| pin.is_empty() || r.account == pin);
+    Ok(rows)
+}
+
 /// Resolve a resume request before touching quotas, launch locks or power settings.
 pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversation>> {
     if cli.cd.is_some() && cli.keys.contains("--all") {
@@ -338,11 +350,12 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
     }
     let folder = cli.cd.as_deref().unwrap_or(&local.folder);
     let scope = (!cli.keys.contains("--all")).then_some(folder);
-    let load = || Ok(list(&app.catalog()?, scope, &local.pin, None));
+    let load = || browse(app, scope, &local.pin);
     let item = if let Some(identity) = cli.identity() {
         let mut rows = if let Some(id) = cli.id() {
             let dir = scope.filter(|_| local.explicit || cli.cd.is_some());
-            let lookup = list(&app.catalog()?, dir, "", Some(&id));
+            let mut lookup = list(&app.catalog()?, dir, Some(&id));
+            lookup.truncate(1);
             if lookup.is_empty() && dir.is_some() {
                 invalid!(
                     "Conversation {} was not found in {}. Check the ID or open it from its own project.",
@@ -352,11 +365,7 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
             }
             lookup
         } else {
-            let title = identity.to_lowercase();
-            load()?
-                .into_iter()
-                .filter(|r| r.title.to_lowercase() == title)
-                .collect()
+            names::matching(load()?, identity)
         };
         match rows.len() {
             0 => invalid!(

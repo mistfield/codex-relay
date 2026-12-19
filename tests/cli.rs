@@ -18,6 +18,8 @@ mod history;
 mod install;
 #[path = "cli/launch.rs"]
 mod launch;
+#[path = "cli/naming.rs"]
+mod naming;
 #[path = "cli/power.rs"]
 mod power;
 #[path = "cli/resume.rs"]

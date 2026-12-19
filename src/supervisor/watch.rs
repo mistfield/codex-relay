@@ -43,6 +43,7 @@ pub struct Events {
     pub limit: bool,
     pub command: bool,
     pub user: bool,
+    parent: Option<String>,
     turn: bool,
 }
 impl Events {
@@ -53,8 +54,11 @@ impl Events {
             return;
         }
         let p = &record["payload"];
-        if history::user_input(record).is_some() {
+        if !self.user
+            && let Some((text, _)) = history::user_input(record)
+        {
             self.user = true;
+            self.parent = sessions::parent(&text);
             self.turn = true;
         }
         if record["type"] != "event_msg" {
@@ -124,6 +128,7 @@ pub struct Watch<'a> {
     pub tracked: Option<Conversation>,
     pub switched: bool,
     pub saw_user: bool,
+    pub fresh: bool,
 }
 
 impl<'a> Watch<'a> {
@@ -165,6 +170,7 @@ impl<'a> Watch<'a> {
             writer: false,
             switched: false,
             saw_user: false,
+            fresh: false,
         };
         watch.publish()?;
         Ok(watch)
@@ -261,12 +267,14 @@ impl<'a> Watch<'a> {
                 len: m.len(),
                 offset: 0,
             });
+            self.fresh = !old;
             candidate = Some(Conversation {
                 id,
                 account: self.profile.name.clone(),
                 cwd: dir,
                 path,
                 title: String::new(),
+                chain: Default::default(),
                 modified,
                 parent: None,
             });
@@ -295,6 +303,9 @@ impl<'a> Watch<'a> {
             return Ok(Events::default());
         }
         let events = Events::read(&item.path, &mut state.offset, self.start, finished)?;
+        if events.user && !self.saw_user && self.fresh {
+            self.tracked.as_mut().unwrap().parent = events.parent.clone();
+        }
         self.saw_user |= events.user;
         Ok(events)
     }

@@ -587,3 +587,91 @@ fn cancelling_the_kitty_preview_restores_the_title_and_cursor() {
     assert_eq!(out.matches("\x1b[23;0t").count(), 1);
     assert!(out.contains("\x1b[?1049l\x1b[23;0t"));
 }
+
+#[test]
+fn picker_renames_whole_chain_locally_preserving_previous_search_and_original_logs() {
+    let l = Lab::new();
+    let a = l.log(1, SID1, "Старый заголовок", &l.web);
+    let b = l.log(2, SID2, "Continue session", &l.web);
+    fs::write(
+        &b,
+        records(&[
+            meta(SID2, &l.web),
+            user(&format!("Continue session {SID1}")),
+        ]),
+    )
+    .unwrap();
+    let before = (read(&a), read(&b));
+    let mut p = Pty::start(&mut l.cmd(&["web", "resume"]));
+    p.until("n rename");
+    p.key("n");
+    p.until("Name entire chain");
+    p.key("Night Pilot\r");
+    let frame = p.until("Chain name updated");
+    assert!(frame.contains("Night Pilot #1") && frame.contains("Night Pilot #2"));
+    assert!(frame.contains("Accounts  1 → 2"));
+    p.key("/СТАРЫЙ\r");
+    p.until("Search  СТАРЫЙ\r");
+    p.key("q");
+    p.finish(0);
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+    let mut p = Pty::start(&mut l.cmd(&["2", "resume"]));
+    let only = p.until("Night Pilot #2");
+    assert!(only.contains("Chat 2 of 2") && !only.contains("Night Pilot #1"));
+    p.key("n");
+    p.until("restore original");
+    p.key("\r");
+    let frame = p.until("Chain name updated");
+    assert!(frame.contains("Старый заголовок #2"));
+    p.key("q");
+    p.finish(0);
+    assert_eq!((read(a), read(b)), before);
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+}
+
+#[test]
+fn cancelling_a_picker_rename_leaves_no_file_and_narrow_panes_keep_the_number() {
+    let l = Lab::new();
+    l.log(
+        1,
+        SID1,
+        "A particularly long series name with an extra subtitle",
+        &l.web,
+    );
+    let mut p = Pty::start(&mut l.cmd(&["resume"]));
+    p.until("n rename");
+    p.key("nCancel this");
+    p.until("Cancel this_");
+    p.key("\x1b");
+    p.until("n rename");
+    p.resize(38, 10);
+    let frame = p.until("Resume");
+    assert!(frame.contains("… #1"));
+    p.key("q");
+    p.finish(0);
+    assert!(!l.base.join(".relay-titles").exists());
+}
+
+#[test]
+fn picker_search_by_number_and_id_excludes_other_parts_and_old_title_references() {
+    let l = Lab::new();
+    l.log(1, SID1, "Night Pilot #1", &l.web);
+    let b = l.log(2, SID2, &format!("Continue session {SID1}"), &l.web);
+    fs::write(
+        b,
+        records(&[
+            meta(SID2, &l.web),
+            user(&format!("Continue session {SID1}")),
+        ]),
+    )
+    .unwrap();
+    for q in ["Night Pilot #1", "11111111"] {
+        let mut p = Pty::start(&mut l.cmd(&["resume"]));
+        p.until("1/2");
+        p.key(&format!("/{q}\r"));
+        p.until("1/1");
+        p.key("\r");
+        p.finish(0);
+        assert_eq!(l.argv("1")[2], SID1);
+    }
+}

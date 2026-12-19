@@ -4,6 +4,7 @@
     "api": "~/Projects/service"
   },
   "auto_no_sleep": false,
+  "english_titles": false,
   "share_config": false,
   "share_history": false
 }

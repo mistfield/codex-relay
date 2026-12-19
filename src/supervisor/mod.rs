@@ -1,5 +1,6 @@
 //! Launch the real Codex client on the user's terminal, preserving exit status
 //! and leaving the active client in place if local history cannot be read.
+mod naming;
 mod watch;
 use crate::{
     App,
@@ -59,7 +60,12 @@ struct Launch<'a> {
     native: bool,
 }
 impl Launch<'_> {
-    fn run(&self, argv: Vec<String>, hud: &mut Status) -> Result<ClientExit> {
+    fn run(
+        &self,
+        argv: Vec<String>,
+        hud: &mut Status,
+        mut naming: naming::Plan,
+    ) -> Result<ClientExit> {
         self.profile.link_config(self.app)?;
         let source = self.source.map(|r| r.id.as_str());
         let mut watch = Watch::begin(
@@ -104,7 +110,7 @@ impl Launch<'_> {
                             "Relay monitoring stopped. Waiting for the current client to exit."
                         );
                     }
-                    Ok(_) => {}
+                    Ok(_) => naming.apply(self, &watch, finished),
                 }
             }
             if finished {
@@ -127,6 +133,7 @@ impl Launch<'_> {
         runtime::check()?;
         if hit {
             let _ = watch.read(true);
+            naming.apply(self, &watch, true);
         }
         let missing_request = !watch.saw_user && !watch.switched;
         Ok(ClientExit {
@@ -191,13 +198,21 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         let profile = &chosen.profile;
         let name = profile.name.as_str();
         let native = !started && source.is_some() && preferred == name;
+        let naming = naming::Plan::choose(app, cli, source.as_ref(), native);
         let argv = match &source {
             None => cli.argv.clone(),
             Some(item) if native => cli.native_resume(&item.id),
             Some(item) => {
                 cli.check_transfer()?;
                 hud.switching(preferred, name);
-                let prompt = history::prompt(app, item, pending, !images.is_empty(), started)?;
+                let prompt = history::prompt(
+                    app,
+                    item,
+                    pending,
+                    !images.is_empty(),
+                    started,
+                    naming.suggestion(),
+                )?;
                 if !io::stderr().is_terminal() {
                     eprintln!("New chat from local history  ·  account {preferred} → {name}");
                 }
@@ -228,7 +243,9 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             source: source.as_ref(),
             native,
         };
-        let result = client.run(cli.with_defaults(argv, &app.config), &mut hud)?;
+        let mut argv = cli.with_defaults(argv, &app.config);
+        naming.configure(&mut argv, cli, profile, &cwd);
+        let result = client.run(argv, &mut hud, naming)?;
         let Some(saved) = result.limit else {
             return Ok(result.code);
         };
