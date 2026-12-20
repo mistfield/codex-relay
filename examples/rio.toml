@@ -1,0 +1,10 @@
+# Merge these entries with your existing Rio config. Install both fonts
+# from assets/ in ~/Library/Fonts. Rio 0.5.32 excludes the end code point.
+env-vars = ["CODEX_HUD_FONT=motion"]
+
+[fonts]
+symbol-map = [
+  { start = "E900", end = "E90D", font-family = "CodexHUDMotion" },
+  { start = "E910", end = "EA30", font-family = "CodexHUDv4" },
+  { start = "EA40", end = "EA88", font-family = "CodexHUDMotion" },
+]

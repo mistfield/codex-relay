@@ -255,6 +255,8 @@ impl<'a> Session<'a> {
         }
     }
     fn enable(&self, hud: &mut Status) -> Result<()> {
+        // An earlier observation can be stale after waiting for an account.
+        hud.awake = false;
         let _guard = runtime::mutex(self.locks, ".power.lock")?;
         let enabled = state().context("Cannot read the current sleep setting.")?;
         if !enabled {

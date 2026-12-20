@@ -68,7 +68,7 @@ impl Launch<'_> {
     ) -> Result<ClientExit> {
         self.profile.link_config(self.app)?;
         let source = self.source.map(|r| r.id.as_str());
-        hud.finish_grace()?;
+        hud.finish_preparation(&self.profile.name)?;
         let mut watch = Watch::begin(
             self.profile,
             self.cwd,
@@ -80,7 +80,7 @@ impl Launch<'_> {
         let mut cmd = Command::new(&self.app.binary);
         self.profile.configure(&mut cmd);
         cmd.args(argv).current_dir(self.cwd);
-        hud.before_client(&self.profile.name);
+        let _handoff = hud.before_client(&self.profile.name);
         runtime::check()?;
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
@@ -187,6 +187,9 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     let mut images = cli.image_flags.as_slice();
     if hud.enabled {
         hud.awake = power::active();
+        if !cli.remote() && matches!(cli.command.as_str(), "" | "resume") {
+            hud.begin(auto);
+        }
     }
     loop {
         let started = previous.is_some();

@@ -2,7 +2,7 @@ use super::*;
 const AUTO: &str = ".disablesleep-managed";
 const MANUAL: &str = ".disablesleep-manual";
 
-fn setup() -> Lab {
+pub(super) fn setup() -> Lab {
     let l = Lab::new();
     l.settings(json!({"auto_no_sleep":true}));
     l.put("state", "0");
@@ -12,7 +12,7 @@ fn setup() -> Lab {
     );
     l
 }
-fn command(l: &Lab, args: &[&str]) -> Command {
+pub(super) fn command(l: &Lab, args: &[&str]) -> Command {
     let mut cmd = l.cmd(args);
     cmd.env("CODEX_NOSLEEP_FAKE_STATE", l.home.join("state"))
         .env("CODEX_NOSLEEP_PMSET_MOCK", l.home.join("toggle"));

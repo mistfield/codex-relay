@@ -190,6 +190,7 @@ const HELP: &str = "Codex Relay
   codex 2                  Start with account 2
   codex <project>          Start in a configured project folder
   codex --demo             Preview a switch offline
+  codex --demo start       Preview account selection offline
   codex --demo queue       Include the wait for an available account
   codex --relay-version    Show the installed Relay version
 

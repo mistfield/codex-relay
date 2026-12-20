@@ -13,6 +13,7 @@ const ENTER: &str = "\x1b[?1049h";
 const EXIT: &str = "\x1b[?1049l";
 const CHECK: &str = "checking accounts";
 const AWAKE: &str = "no-sleep active";
+const GREEN: &str = "\x1b[38;2;158;206;106mno-sleep active\x1b[0m";
 
 struct Pty {
     master: File,
@@ -672,7 +673,7 @@ fn kitty_preview_follows_the_switch_and_restores_the_title() {
     let check = p.until(CHECK);
     assert!(check.contains("\x1b[22;0t\x1b]0;codex · 2 · web\x07"));
     let switched = p.until("switching  2 → 3");
-    assert!(switched.contains("\x1b]0;codex · 2 → 3 · web\x07"));
+    assert!(!switched.contains("\x1b]0;codex · 2 → 3 · web\x07"));
     p.resize(12, 2);
     let small = p.until("2 → 3");
     assert!(small.contains("no-sleep") && !small.contains('…'));
@@ -789,27 +790,201 @@ fn picker_search_by_number_and_id_excludes_other_parts_and_old_title_references(
 }
 
 #[test]
-fn kitty_handoff_keeps_the_route_in_the_title_while_the_client_runs() {
+fn kitty_handoff_uses_the_second_row_and_keeps_the_title_short() {
     let l = Lab::new();
     l.shared();
     l.log(1, SID1, "Night Train", &l.web);
-    let mut p = Pty::start(
+    let out = Pty::start(
         active(&l, &["2", "web", "resume", SID1])
             .env("PROBE_DELAY", "0.45")
-            .env("TERM", "xterm-kitty")
-            .env("HOLD", "yes"),
-    );
-    let before = p.until("CLIENT 2");
-    assert!(before.contains("\x1b]0;codex · 1 → 2 · web\x07"));
-    assert!(before.contains(CHECK));
-    assert!(!before.contains("switching") && !before.contains("codex · 2 · web"));
-    let after = p.until("\x1b]0;codex · 2 · web\x07");
-    assert!(!after.contains(ENTER) && !after.contains("\x1b[H"));
-    l.put("release", "");
-    let out = p.finish(0);
-    assert_eq!(out.matches("codex · 2 · web").count(), 1);
+            .env("TERM", "xterm-kitty"),
+    )
+    .finish(0);
+    let (before, after) = out.split_once("CLIENT 2").unwrap();
+    let (checking, transition) = before.split_once("switching  1 → 2").unwrap();
+    assert!(checking.contains(CHECK));
+    assert!(!transition.contains(CHECK));
+    assert_eq!(before.matches("codex · 2 · web").count(), 1);
+    assert!(!before.contains("codex · 1 → 2") && !before.contains("selected"));
+    assert!(!after.contains("switching") && !after.contains("codex · 2 · web"));
     assert!(!out.contains("\x1b[38;2;"));
-    assert!(out.ends_with("codex · 2 · web\x07"));
+}
+
+#[test]
+fn first_kitty_start_checks_and_selects_in_place_then_hands_off_the_last_frame() {
+    let l = power::setup();
+    l.status(["weekly", "ok", "weekly"]);
+    let out = Pty::start(
+        power::command(&l, &[])
+            .env("TERM", "xterm-kitty")
+            .env("CODEX_HUD_FONT", "1")
+            .env_remove("NO_COLOR"),
+    )
+    .finish(0);
+    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    let visible = sgr.replace_all(&out, "");
+    let (before, after) = visible.split_once("CLIENT 2").unwrap();
+    let (moon, checking) = before.split_once(CHECK).unwrap();
+    assert!(moon.starts_with("\x1b[?1049h\x1b[?25l\x1b[H\u{e900}  no-sleep mode …"));
+    let (progress, selected) = checking.split_once("✦  account 2 selected").unwrap();
+    assert!(progress.contains(AWAKE) && !before.contains('\u{e90c}'));
+    assert_eq!(before.matches("\x1b[H").count(), 2); // Relay, then the client
+    assert!(before.contains("\x1b[2;1H✦  account 2 selected"));
+    assert!(
+        selected
+            .contains("\x1b[?2026h\x1b]0;codex · 2 · website\x07\x1b[?25h\x1b[?1049l\x1b[?1049h")
+    );
+    assert!(!selected.contains(CHECK) && !before.contains("switching"));
+    assert_eq!(before.matches("\x1b]0;").count(), 1);
+    assert!(!after.contains(AWAKE) && !after.contains("selected"));
+    assert!(after.ends_with("\x1b[?2026l"));
+    assert!(out.contains(GREEN));
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
+fn failed_power_request_never_gets_a_green_moon() {
+    let l = power::setup();
+    l.put("fail-1", "");
+    let out = Pty::start(
+        power::command(&l, &[])
+            .env("TERM", "xterm-kitty")
+            .env("CODEX_HUD_FONT", "1")
+            .env_remove("NO_COLOR"),
+    )
+    .finish(0);
+    let text = regex::Regex::new(r"\x1b\[[0-9;]*m")
+        .unwrap()
+        .replace_all(&out, "");
+    assert!(text.contains("no-sleep mode …") && text.contains("no-sleep off"));
+    assert!(!out.contains("\x1b[32m") && !out.contains(GREEN) && !text.contains(AWAKE));
+    assert!(text.contains("account 1 selected") && text.contains("CLIENT 1"));
+    assert!(l.activity("transitions").is_empty());
+}
+
+#[test]
+fn rio_keeps_the_moon_and_star_in_motion_for_the_whole_switch() {
+    let l = Lab::new();
+    let out = Pty::start(
+        l.cmd(&["--demo"])
+            .env("TERM_PROGRAM", "rio")
+            .env("CODEX_HUD_FONT", "motion")
+            .env_remove("NO_COLOR"),
+    )
+    .finish(0);
+    let (check, switch) = out.split_once("switching  ").unwrap();
+    assert!(check.contains(GREEN) && switch.contains(GREEN));
+    assert!(!out.contains("\x1b[32m") && !out.contains('\u{e90c}'));
+    for range in ['\u{ea40}'..='\u{ea63}', '\u{ea64}'..='\u{ea87}'] {
+        let shapes: std::collections::HashSet<_> =
+            switch.chars().filter(|c| range.contains(c)).collect();
+        assert!(shapes.len() >= 20);
+    }
+    let text = regex::Regex::new(r"\x1b\[[0-9;]*m")
+        .unwrap()
+        .replace_all(&out, "");
+    assert!(text.contains("switching  2 ───────→ 3"));
+    assert_eq!(text.matches(ENTER).count(), 1);
+    assert_eq!(text.matches(EXIT).count(), 1);
+    assert!(out.ends_with("\x1b[23;0t"));
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+}
+
+#[test]
+fn rio_launch_hands_off_the_confirmed_status_once() {
+    let l = power::setup();
+    let out = Pty::start(
+        power::command(&l, &[])
+            .env("TERM", "rio")
+            .env("CODEX_HUD_FONT", "motion")
+            .env_remove("NO_COLOR"),
+    )
+    .finish(0);
+    let (before, after) = out.split_once("CLIENT 1").unwrap();
+    let (pending, active) = before.split_once(GREEN).unwrap();
+    assert!(pending.contains("no-sleep mode …") && !pending.contains(AWAKE));
+    let plain = regex::Regex::new(r"\x1b\[[0-9;]*m")
+        .unwrap()
+        .replace_all(active, "");
+    assert!(plain.contains("account 1 selected"));
+    assert!(plain.contains("\x1b[?2026h\x1b]0;codex · 1 · website\x07"));
+    assert!(!after.contains(AWAKE) && !after.contains("selected"));
+    assert!(after.ends_with("\x1b[?2026l"));
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
+}
+
+#[test]
+fn rio_leaves_multiplexers_and_inline_clients_alone() {
+    let l = Lab::new();
+    for cmd in [
+        active(&l, &[]).env("TMUX", "1"),
+        active(&l, &[]).env("STY", "1"),
+        &mut active(&l, &["--no-alt-screen"]),
+    ] {
+        let out = Pty::start(cmd.env("TERM_PROGRAM", "rio")).finish(0);
+        assert!(out.contains("CLIENT 1"));
+        assert!(!out.contains("selected") && !out.contains("\x1b[?2026h"));
+    }
+}
+
+#[test]
+fn rio_motion_still_works_without_color() {
+    let l = Lab::new();
+    let out = Pty::start(
+        active(&l, &[])
+            .env("TERM", "rio")
+            .env("CODEX_HUD_FONT", "motion"),
+    )
+    .finish(0);
+    let visible = out.split_once("CLIENT 1").unwrap().0;
+    let (_, selected) = visible.split_once("account 1 selected").unwrap();
+    assert!(selected.contains(AWAKE));
+    assert!(
+        selected
+            .chars()
+            .any(|c| ('\u{ea65}'..='\u{ea87}').contains(&c))
+    );
+    assert!(!visible.contains("\x1b[38;") && !visible.contains("\x1b[32m"));
+}
+
+#[test]
+fn kitty_skips_the_moon_when_power_is_off_and_does_not_repeat_it_in_the_title() {
+    let l = Lab::new();
+    let out = Pty::start(l.cmd(&["3", "web"]).env("TERM", "xterm-kitty")).finish(0);
+    assert!(!out.contains("no-sleep") && !out.contains('☾'));
+    assert!(out.contains("account 3 selected") && out.contains("codex · 3 · web\x07"));
+    assert!(out.find(CHECK).unwrap() < out.find("account 3 selected").unwrap());
+}
+
+#[test]
+fn start_preview_is_offline_and_cancellable_with_no_system_changes() {
+    let l = power::setup();
+    l.put(SETTINGS, "invalid");
+    let mut p = Pty::start(power::command(&l, &["--demo", "start"]).env("TERM", "xterm-kitty"));
+    p.until(CHECK);
+    p.until("account 12 selected");
+    p.interrupt();
+    let out = p.finish(130);
+    assert_eq!(out.matches(ENTER).count(), 1);
+    assert_eq!(out.matches(EXIT).count(), 1);
+    assert!(!out.contains("\x1b]0;") && !out.contains("2026h"));
+    for f in ["probes", "launches", "transitions"] {
+        assert!(l.activity(f).is_empty());
+    }
+}
+
+#[test]
+fn kitty_can_cancel_during_selection_before_the_client_starts() {
+    let l = power::setup();
+    let mut p = Pty::start(power::command(&l, &[]).env("TERM", "xterm-kitty"));
+    p.until("account 1 selected");
+    p.interrupt();
+    let out = p.finish(130);
+    assert!(out.contains(EXIT) && !out.contains("2026h"));
+    assert_eq!(l.count(), 0);
+    assert!(l.activity("launches").is_empty());
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
 }
 
 #[test]
@@ -834,10 +1009,33 @@ fn animated_handoff_uses_the_grace_and_does_not_repaint_the_client() {
     assert!(check.contains(CHECK) && !switching.contains(CHECK));
     assert!(switching.contains("switching  1 ───────→ 2"));
     assert_eq!(screen.matches(AWAKE).count(), 1);
-    assert_eq!(screen.matches("codex · 1 → 2 · web").count(), 1);
-    assert!(check.contains("codex · 1 → 2 · web"));
+    assert!(!screen.contains("codex · 1 → 2 · web"));
+    assert_eq!(screen.matches("codex · 2 · web").count(), 1);
+    assert!(switching.contains("codex · 2 · web"));
     assert!(!after.contains("switching") && !after.contains("\x1b[38;2;"));
     assert_eq!(out.matches(ENTER).count(), out.matches(EXIT).count());
+}
+
+#[test]
+fn long_kitty_probe_keeps_the_actual_switch_in_place() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    let mut p = Pty::start(
+        active(&l, &["web"])
+            .env("TERM", "xterm-kitty")
+            .env("PROBE_DELAY", "0.53")
+            .env("CODEX_RELAY_GRACE_SEC", "0.35"),
+    );
+    p.until("CLIENT 1");
+    let before = p.until("switching  1 → 2");
+    assert!(before.contains(CHECK));
+    let result = Instant::now();
+    let after = p.until("CLIENT 2");
+    assert!(result.elapsed() >= Duration::from_millis(550));
+    assert!(!after.contains(CHECK) && !after.contains("codex · 1 → 2"));
+    assert!(after.contains("codex · 2 · web"));
+    p.finish(0);
 }
 
 #[test]

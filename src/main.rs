@@ -55,8 +55,9 @@ fn run() -> Result<i32> {
     if args.first().is_some_and(|a| a == "--demo") {
         return match &args[1..] {
             [] => ui::status::demo(false),
+            [mode] if mode == "start" => ui::status::demo_start(),
             [mode] if mode == "queue" => ui::status::demo(true),
-            _ => invalid!("Usage: codex --demo [queue]"),
+            _ => invalid!("Usage: codex --demo [start | queue]"),
         };
     }
     if args == ["--relay-version"] {

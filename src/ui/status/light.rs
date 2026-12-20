@@ -1,10 +1,12 @@
-//! True-colour accents for Kitty. Text and geometry stay fixed during motion.
+//! True-colour accents. Text and geometry stay fixed during motion.
 //! Both account names are readable on the very first frame.
+use super::PERIOD_MS;
 use std::fmt::Write;
 use unicode_width::UnicodeWidthStr;
 
 type Rgb = [u8; 3];
 
+const LEAF: Rgb = [158, 206, 106];
 const AMBER: Rgb = [224, 175, 104];
 const HONEY: Rgb = [255, 239, 189];
 const SKY: Rgb = [125, 207, 255];
@@ -27,6 +29,31 @@ fn glow(distance: f32, radius: f32) -> f32 {
     x * x * (3. - 2. * x)
 }
 
+fn pulse(ms: u64) -> f32 {
+    let phase = (ms % PERIOD_MS) as f32 / PERIOD_MS as f32;
+    0.5 + 0.5 * (std::f32::consts::TAU * phase).cos()
+}
+
+/// The status keeps its own green even with a monochrome ANSI palette.
+/// Only the crescent breathes. At rest the label never changes brightness.
+pub(super) fn active(icon: Option<char>, label: &str, ms: u64) -> String {
+    let mut out = String::with_capacity(72);
+    if let Some(icon) = icon {
+        let amount = if icon == '☾' { 0. } else { pulse(ms) };
+        ink(&mut out, mix(LEAF, [198, 241, 154], amount));
+        let _ = write!(out, "{icon}  ");
+    }
+    ink(&mut out, LEAF);
+    out.push_str(label);
+    out.push_str("\x1b[0m");
+    out
+}
+
+fn sparkle(out: &mut String, icon: char, ms: u64) {
+    ink(out, mix(LILAC, [235, 244, 255], pulse(ms).powi(2)));
+    let _ = write!(out, "{icon}  ");
+}
+
 /// A single soft glint sweeps the label. Idle sections use one SGR sequence.
 pub(super) fn checking(icon: char, ms: u64) -> String {
     let head = (ms % 1150) as f32 / 29. - 4.5;
@@ -46,19 +73,34 @@ pub(super) fn checking(icon: char, ms: u64) -> String {
     out
 }
 
+/// One sweep from the star to the account number. Keep every cell in place.
+pub(super) fn selected(star: char, account: &str, ms: u64) -> String {
+    let mut out = String::with_capacity(256);
+    let head = ms as f32 / 36. - 1.;
+    sparkle(&mut out, star, ms);
+    for (i, ch) in "account ".chars().enumerate() {
+        ink(&mut out, mix(SKY, MINT, glow(head - i as f32 - 2., 3.)));
+        out.push(ch);
+    }
+    ink(&mut out, mix(SKY, [237, 255, 253], glow(head - 10., 4.)));
+    let _ = write!(out, "\x1b[1m{account}\x1b[0m");
+    ink(&mut out, SKY);
+    out.push_str(" selected\x1b[0m");
+    out
+}
+
 /// The light travels along the arrow and comes to rest at the destination.
 /// This is a direction cue, independent of the duration of the history read.
-pub(super) fn switching(from: &str, to: &str, width: usize, ms: u64) -> Option<String> {
+pub(super) fn switching(star: char, from: &str, to: &str, width: usize, ms: u64) -> Option<String> {
     let span = width.checked_sub("✦  switching   → ".width() + from.width() + to.width() + 1)?;
     let span = span.min(7);
     if span < 3 || from.is_empty() || to.is_empty() {
         return None;
     }
-    let sweep = (ms % 1550) as f32 / 620.;
+    let sweep = (ms % PERIOD_MS) as f32 / 620.;
     let position = sweep * (span + 2) as f32 - 1.;
     let mut out = String::with_capacity(340);
-    ink(&mut out, mix(LILAC, MINT, glow(sweep, 0.42)));
-    out.push_str("✦  ");
+    sparkle(&mut out, star, ms);
     ink(&mut out, SKY);
     out.push_str("switching  ");
     ink(&mut out, LILAC);

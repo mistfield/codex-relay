@@ -567,6 +567,11 @@ fn demo_modes_are_offline_even_with_redirected_output_or_a_typo() {
         assert!(!text.contains('\x1b'));
     }
     assert!(!quick.contains("in queue") && full.contains("in queue"));
-    assert!(l.run(&["--demo", "wrong"], 2).contains("--demo [queue]"));
+    assert!(
+        l.run(&["--demo", "wrong"], 2)
+            .contains("--demo [start | queue]")
+    );
+    let start = l.run(&["--demo", "start"], 0);
+    assert!(start.contains("account 12 selected") && !start.contains("switching"));
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }

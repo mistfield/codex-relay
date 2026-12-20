@@ -19,14 +19,47 @@ use unicode_width::UnicodeWidthStr;
 
 pub const TICK: Duration = Duration::from_millis(125);
 const MOTION: Duration = Duration::from_millis(40);
+const FRAMES: u32 = 36;
+const PERIOD_MS: u64 = FRAMES as u64 * MOTION.as_millis() as u64;
 const REVEAL: Duration = Duration::from_millis(280);
 const TITLE_TIME: Duration = Duration::from_secs(3);
+const MOON_LEAD: Duration = Duration::from_millis(160);
+const INTRO: Duration = Duration::from_millis(760);
+const CONFIRM: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Power {
+    Hidden,
+    Pending,
+    Active,
+    Unavailable,
+}
+
+struct Opening {
+    auto: bool,
+    route: Option<Action>,
+}
+
+// In Rio and Kitty, freeze the last Relay frame across the two screen changes.
+// Codex ends synchronized output with its first paint. Explicitly unwind
+// after the child exits, including errors before its first paint or spawn.
+// Never write into an active client or wait for a terminal reply.
+pub struct Handoff(bool);
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        if self.0 {
+            err("\x1b[?2026l");
+        }
+    }
+}
 
 #[derive(Clone, Default, PartialEq)]
 enum Action {
     #[default]
     Hidden,
     Checking,
+    Selected(String),
     Queued {
         next: Option<(i64, String)>,
         low_balance: bool,
@@ -89,59 +122,139 @@ fn kitty() -> bool {
     env::var_os("KITTY_WINDOW_ID").is_some()
         || env::var("TERM").is_ok_and(|term| term.contains("kitty"))
 }
-fn hud_font() -> bool {
-    match env::var("CODEX_HUD_FONT") {
-        Ok(setting) => setting == "1",
-        Err(_) => kitty() && home().join("Library/Fonts/CodexHUDv4.ttf").is_file(),
+
+fn direct_hud() -> bool {
+    let rio = env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("rio"))
+        || matches!(env::var("TERM").as_deref(), Ok("rio" | "xterm-rio"));
+    (kitty() || rio) && env::var_os("TMUX").is_none() && env::var_os("STY").is_none()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icons {
+    Unicode,
+    V4,
+    Motion,
+}
+
+impl Icons {
+    fn detect() -> Self {
+        match env::var("CODEX_HUD_FONT").as_deref() {
+            Ok("motion") => Self::Motion,
+            Ok("1") => Self::V4,
+            Err(_) if kitty() && home().join("Library/Fonts/CodexHUDv4.ttf").is_file() => Self::V4,
+            _ => Self::Unicode,
+        }
+    }
+
+    fn moon(self, ms: u64) -> char {
+        let frame = motion_frame(ms);
+        match self {
+            Self::Motion => char::from_u32(0xea40 + frame).unwrap(),
+            Self::V4 => char::from_u32(0xe900 + frame / 3).unwrap(),
+            Self::Unicode => '☾',
+        }
+    }
+
+    fn star(self, ms: u64) -> char {
+        if self == Self::Motion {
+            char::from_u32(0xea64 + motion_frame(ms)).unwrap()
+        } else {
+            '✦'
+        }
+    }
+
+    fn clock(self, ms: u64) -> char {
+        let tick = ms / TICK.as_millis() as u64;
+        if self == Self::Unicode {
+            ['◷', '◶', '◵', '◴'][tick as usize % 4]
+        } else {
+            char::from_u32(0xe910 + (tick % 288) as u32).unwrap()
+        }
     }
 }
+
+fn motion_frame(ms: u64) -> u32 {
+    ((ms % PERIOD_MS) / MOTION.as_millis() as u64) as u32
+}
+
+// Quantize both timestamps before subtracting them. A switch can start
+// between ticks and must not make the star repeat or skip the next pose.
+fn action_ms(screen: Duration, start: Duration) -> u64 {
+    let tick = MOTION.as_millis();
+    let steps = (screen.as_millis() / tick).saturating_sub(start.as_millis() / tick);
+    (steps * tick) as u64
+}
+
 struct Frame {
     width: usize,
     height: usize,
-    tick: u32,
+    // The moon keeps its phase across actions. The lower row starts its own sweep.
+    screen_ms: u64,
     color: bool,
-    icons: bool,
+    icons: Icons,
     light: bool,
     ms: u64,
 }
 impl Frame {
-    fn rows(&self, action: &Action, awake: bool) -> Vec<String> {
-        let mut rows = vec![];
+    fn rows(&self, action: &Action, power: Power) -> Vec<String> {
+        let mut rows = Vec::with_capacity(2);
+        if self.width <= 1 {
+            return rows;
+        }
         let with_icon = self.width > 13;
         let available = self.width.saturating_sub(if with_icon { 4 } else { 1 });
-        let mut line = |icon: char, text: &str, short: &str, tint: u8| {
-            let text = if text.width() > available {
-                short
-            } else {
-                text
-            };
+        let fit = |text: &str, short: &str| {
+            clip(
+                if text.width() > available {
+                    short
+                } else {
+                    text
+                },
+                available,
+            )
+        };
+        let line = |icon: char, text: &str, short: &str, tint: u8| {
+            let text = fit(text, short);
             let row = if with_icon {
                 format!("{icon}  {text}")
             } else {
-                text.to_owned()
+                text
             };
-            let row = clip(&row, self.width.saturating_sub(1));
-            if !row.is_empty() {
-                rows.push(if self.color {
-                    format!("\x1b[{tint}m{row}\x1b[0m")
-                } else {
-                    row
-                });
+            if self.color {
+                format!("\x1b[{tint}m{row}\x1b[0m")
+            } else {
+                row
             }
         };
-        if awake && (self.height > 1 || matches!(action, Action::Hidden)) {
-            let moon = if self.icons {
-                if matches!(action, Action::Checking | Action::Queued { .. }) {
-                    char::from_u32(0xe900 + self.tick / 2 % 12).unwrap()
-                } else {
-                    '\u{e90c}'
+        if power != Power::Hidden && (self.height > 1 || matches!(action, Action::Hidden)) {
+            let moon = self.icons.moon(self.screen_ms);
+            let full = "no-sleep active";
+            let short = "no-sleep";
+            rows.push(match power {
+                Power::Pending => line(moon, "no-sleep mode …", "no-sleep …", 37),
+                Power::Active if self.light => {
+                    light::active(with_icon.then_some(moon), &fit(full, short), self.screen_ms)
                 }
-            } else {
-                '☾'
-            };
-            line(moon, "no-sleep active", "no-sleep", 32);
+                Power::Active => line(moon, full, short, 32),
+                Power::Unavailable => line('○', "no-sleep off", "sleep off", 33),
+                Power::Hidden => unreachable!(),
+            });
         }
-        if let Action::Switching { from, to } = action {
+        let star = self.icons.star(self.ms);
+        if let Action::Selected(account) = action {
+            let full = format!("account {account} selected");
+            let compact = format!("account {account}");
+            if self.light && with_icon && full.width() <= available {
+                rows.push(light::selected(star, account, self.ms));
+            } else {
+                let short = if compact.width() <= available {
+                    &compact
+                } else {
+                    account
+                };
+                rows.push(line(star, &full, short, 36));
+            }
+        } else if let Action::Switching { from, to } = action {
             let route = format!("{from} → {to}");
             let label = format!("switching  {route}");
             let destination = format!("→ {to}");
@@ -153,25 +266,21 @@ impl Frame {
                 to
             };
             if self.light
-                && let Some(glow) = light::switching(from, to, self.width, self.ms)
+                && let Some(glow) = light::switching(star, from, to, self.width, self.ms)
             {
                 rows.push(glow);
             } else {
-                line('✦', &label, short, 36);
+                rows.push(line(star, &label, short, 36));
             }
         } else if !matches!(action, Action::Hidden) {
-            let clock = if self.icons {
-                char::from_u32(0xe910 + self.tick % 288).unwrap()
-            } else {
-                ['◷', '◶', '◵', '◴'][self.tick as usize % 4]
-            };
+            let clock = self.icons.clock(self.screen_ms);
             if let Action::Queued { next, low_balance } = action {
                 let label = queue_label(next.as_ref(), Local::now(), available, *low_balance);
-                line(clock, &label, "in queue", 33);
+                rows.push(line(clock, &label, "in queue", 33));
             } else if self.light && with_icon && "checking accounts".width() <= available {
                 rows.push(light::checking(clock, self.ms));
             } else {
-                line(clock, "checking accounts", "checking", 33);
+                rows.push(line(clock, "checking accounts", "checking", 33));
             }
         }
         rows
@@ -191,22 +300,19 @@ impl Grace {
     }
 }
 
-fn direct_kitty() -> bool {
-    kitty() && env::var_os("TMUX").is_none() && env::var_os("STY").is_none()
-}
-
 pub struct Status {
     pub enabled: bool,
     pub awake: bool,
     inline: bool,
-    kitty: bool,
+    direct: bool,
     project: String,
-    route_shown: bool,
-    icons: bool,
+    icons: Icons,
     color: bool,
     light: bool,
     action: Action,
     pending_route: Option<Action>,
+    opening: Option<Opening>,
+    unavailable: bool,
     since: Instant,
     screen_started: Instant,
     grace: Option<Grace>,
@@ -217,22 +323,28 @@ impl Status {
     pub fn new(enabled: bool, inline: bool, project: String) -> Self {
         let enabled = enabled && interactive() && io::stderr().is_terminal();
         let now = Instant::now();
-        let kitty = enabled && direct_kitty();
+        let direct = enabled && direct_hud();
         let color = color();
         Self {
             enabled,
             awake: false,
             inline,
-            kitty,
+            direct,
             project,
-            route_shown: false,
-            icons: enabled && hud_font(),
+            icons: if enabled {
+                Icons::detect()
+            } else {
+                Icons::Unicode
+            },
             color,
             light: enabled
                 && color
-                && (kitty || matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))),
+                && (direct
+                    || matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))),
             action: Action::Hidden,
             pending_route: None,
+            opening: None,
+            unavailable: false,
             since: now,
             screen_started: now,
             grace: None,
@@ -242,6 +354,34 @@ impl Status {
     }
     pub fn visible(&self) -> bool {
         self.previous.is_some()
+    }
+
+    // The account probe runs under the animation. Requesting no-sleep alone
+    // never displays the confirmed green moon or changes the power setting.
+    pub fn begin(&mut self, auto: bool) {
+        if self.direct && !self.inline {
+            self.opening = Some(Opening { auto, route: None });
+            self.checking();
+        }
+    }
+
+    fn confirm(&mut self, account: &str) -> Result<()> {
+        if self.opening.is_none() {
+            return Ok(());
+        }
+        if self.visible() && matches!(self.action, Action::Checking) {
+            self.hold_until(self.screen_started + INTRO)?;
+        }
+        let Some(opening) = self.opening.take() else {
+            return Ok(());
+        };
+        self.unavailable = opening.auto && !self.awake;
+        self.show(
+            opening
+                .route
+                .unwrap_or_else(|| Action::Selected(clean(account))),
+        );
+        self.hold_until(self.since + CONFIRM)
     }
     pub fn checking(&mut self) {
         self.show(Action::Checking)
@@ -257,31 +397,53 @@ impl Status {
             from: clean(from),
             to: clean(to),
         };
-        // If the grace is over, keep the current check or countdown in place.
-        // A quick transfer in Kitty needs only the title. A long one gets a
-        // full frame on the first timeout, just like a slow initial check.
-        if self.kitty && self.grace.is_none_or(|g| g.end < Instant::now() + REVEAL) {
+        if let Some(opening) = &mut self.opening {
+            opening.route = Some(action);
+            return;
+        }
+        // Reuse the normal grace whenever possible. A late result still
+        // gets one readable frame on the same screen, including after a queue.
+        if self.direct
+            && !self.inline
+            && self.visible()
+            && let Some(grace) = &mut self.grace
+            && grace.end > grace.reveal_route
+        {
+            grace.end = grace
+                .end
+                .max(Instant::now().max(grace.reveal_route) + CONFIRM);
+            self.show(action);
+            return;
+        }
+        // Keep the title fallback for an explicitly skipped transition.
+        if self.direct && self.grace.is_none_or(|g| g.end < Instant::now() + REVEAL) {
             self.pending_route = Some(action);
         } else {
             self.show(action);
         }
     }
 
-    // Start the existing post-limit grace ONCE. Probing and transfer preparation
-    // use this same interval. A slow operation never earns a second hold.
+    // Probing and transfer preparation share the post-limit grace.
     pub fn after_limit(&mut self, duration: Duration) {
+        self.unavailable = false;
         self.grace = Some(Grace::new(Instant::now(), duration));
-        if !self.kitty || duration >= REVEAL {
+        if !self.direct || duration >= REVEAL {
             self.checking();
         }
     }
 
-    fn cadence(&self) -> Duration {
-        if self.light && !matches!(self.action, Action::Queued { .. }) {
+    // Schedule from the start of the screen. Drawing time and timer slack
+    // would otherwise accumulate and skip a pose every few frames.
+    fn until_next_frame(&self) -> Duration {
+        let cadence = if (self.light || self.icons == Icons::Motion)
+            && !matches!(self.action, Action::Queued { .. })
+        {
             MOTION
         } else {
             TICK
-        }
+        };
+        let offset = self.screen_started.elapsed().as_nanos() % cadence.as_nanos();
+        cadence - Duration::from_nanos(offset as u64)
     }
 
     // Only the owner of the terminal writes frames. The result channel wakes
@@ -297,7 +459,7 @@ impl Status {
             });
             loop {
                 let delay = if self.visible() && self.pending_route.is_none() {
-                    self.cadence()
+                    self.until_next_frame()
                 } else {
                     REVEAL
                 };
@@ -341,25 +503,46 @@ impl Status {
 
     fn draw(&mut self) {
         let now = Instant::now();
-        if now >= self.since {
-            self.show_route_title();
-        }
         let (width, height) = size();
         let (action, since) = if now < self.since {
             (&Action::Checking, self.screen_started)
         } else {
             (&self.action, self.since)
         };
+        let power = if self.awake {
+            Power::Active
+        } else if self.unavailable {
+            Power::Unavailable
+        } else if self.opening.as_ref().is_some_and(|o| o.auto)
+            && matches!(action, Action::Checking)
+        {
+            Power::Pending
+        } else {
+            Power::Hidden
+        };
+        let lead = self.direct
+            && !self.inline
+            && height > 1
+            && power != Power::Hidden
+            && matches!(action, Action::Checking);
+        let screen = now.duration_since(self.screen_started);
+        let reveal = if lead { since + MOON_LEAD } else { since };
         let frame = Frame {
             width,
             height: if self.inline { 1 } else { height },
-            tick: (now.duration_since(self.screen_started).as_millis() / TICK.as_millis()) as u32,
+            screen_ms: screen.as_millis() as u64,
             color: self.color,
             icons: self.icons,
             light: self.light,
-            ms: now.duration_since(since).as_millis() as u64,
+            ms: action_ms(
+                screen,
+                reveal.saturating_duration_since(self.screen_started),
+            ),
         };
-        let rows = frame.rows(action, self.awake);
+        let mut rows = frame.rows(action, power);
+        if now < reveal && rows.len() == 2 {
+            rows[1].clear();
+        }
         let snapshot = (width, height, rows);
         if self.previous.as_ref() == Some(&snapshot) {
             return;
@@ -371,7 +554,7 @@ impl Status {
             && (*w, *h) == (width, height)
             && old.len() == snapshot.2.len()
         {
-            // Keep the moon and the cursor still when only the action changes.
+            // Only repaint changed rows, without clearing the screen between frames.
             let mut updates = String::new();
             for (i, (prev, next)) in old.iter().zip(&snapshot.2).enumerate() {
                 if prev != next {
@@ -391,7 +574,6 @@ impl Status {
         if self.previous.take().is_some() {
             err(if self.inline { "\r\x1b[2K" } else { EXIT });
         }
-        self.route_shown = false;
         self.pending_route = None;
         self.action = Action::Hidden;
     }
@@ -399,15 +581,17 @@ impl Status {
     fn hold_until(&mut self, end: Instant) -> Result<()> {
         loop {
             let remaining = end.saturating_duration_since(Instant::now());
-            if !self.visible() || remaining <= self.cadence() {
+            let delay = self.until_next_frame();
+            if !self.visible() || remaining <= delay {
                 return pause(remaining);
             }
-            pause(self.cadence())?;
+            pause(delay)?;
             self.draw();
         }
     }
 
-    pub fn finish_grace(&mut self) -> Result<()> {
+    pub fn finish_preparation(&mut self, account: &str) -> Result<()> {
+        self.confirm(account)?;
         if let Some(grace) = self.grace {
             self.hold_until(grace.end)?;
             self.grace = None;
@@ -415,28 +599,21 @@ impl Status {
         Ok(())
     }
 
-    fn show_route_title(&mut self) {
-        if self.kitty
-            && !self.route_shown
-            && let Action::Switching { from, to } = &self.action
-        {
-            title(&format!("codex · {from} → {to} · {}", self.project));
-            self.route_shown = true;
+    pub fn before_client(&mut self, account: &str) -> Handoff {
+        let handoff = Handoff(self.direct && !self.inline && self.visible());
+        if handoff.0 {
+            err("\x1b[?2026h");
         }
-    }
-
-    pub fn before_client(&mut self, account: &str) {
-        if let Some(route) = self.pending_route.take() {
-            self.action = route;
-        }
-        self.show_route_title();
         let regular = format!("codex · {account} · {}", self.project);
-        if self.route_shown {
+        // A transition shown on the terminal needs no second copy in the title.
+        if let Some(Action::Switching { from, to }) = self.pending_route.take() {
+            title(&format!("codex · {from} → {to} · {}", self.project));
             self.settle_title = Some((Instant::now() + TITLE_TIME, regular));
         } else {
             title(&regular);
         }
         self.close();
+        handoff
     }
 
     // Once the client owns the terminal, only send a single window title OSC
@@ -465,34 +642,54 @@ fn sample_switch() -> Action {
     }
 }
 
+pub fn demo_start() -> Result<i32> {
+    let mut hud = Status::new(true, false, "~".into());
+    if !hud.enabled {
+        writeln!(
+            io::stdout(),
+            "☾  no-sleep active\n◷  checking accounts\n✦  account 12 selected"
+        )?;
+        return Ok(0);
+    }
+    hud.opening = Some(Opening {
+        auto: true,
+        route: None,
+    });
+    hud.checking();
+    hud.hold_until(hud.screen_started + Duration::from_millis(1200))?;
+    hud.awake = true;
+    hud.confirm("12")?;
+    Ok(0)
+}
+
 pub fn demo(queue: bool) -> Result<i32> {
     let hud = Status::new(true, false, "web".into());
     if !hud.enabled {
         let f = Frame {
             width: 80,
             height: 2,
-            tick: 0,
+            screen_ms: 0,
             color: false,
-            icons: false,
+            icons: Icons::Unicode,
             light: false,
             ms: 0,
         };
-        let mut lines = f.rows(&Action::Checking, true);
+        let mut lines = f.rows(&Action::Checking, Power::Active);
         if queue {
             lines.extend(f.rows(
                 &Action::Queued {
                     next: None,
                     low_balance: false,
                 },
-                false,
+                Power::Hidden,
             ));
         }
-        lines.extend(f.rows(&sample_switch(), false));
+        lines.extend(f.rows(&sample_switch(), Power::Hidden));
         writeln!(io::stdout(), "{}", lines.join("\n"))?;
         return Ok(0);
     }
     // Only use a temporary title where we can save and restore the old one.
-    let preview_title = hud.kitty;
+    let preview_title = hud.direct;
     if preview_title {
         err("\x1b[22;0t");
     }
@@ -505,7 +702,7 @@ pub fn demo(queue: bool) -> Result<i32> {
 
 fn play_demo(mut hud: Status, queue: bool) -> Result<i32> {
     hud.awake = true;
-    if hud.kitty {
+    if hud.direct {
         title("codex · 2 · web");
     }
     hud.checking();
@@ -519,7 +716,7 @@ fn play_demo(mut hud: Status, queue: bool) -> Result<i32> {
     }
     hud.show(sample_switch());
     hud.hold_until(Instant::now() + Duration::from_millis(1850))?;
-    if hud.kitty {
+    if hud.direct {
         title("codex · 3 · web");
     }
     hud.hold_until(Instant::now() + Duration::from_millis(800))?;
@@ -559,14 +756,15 @@ mod tests {
                 let f = Frame {
                     width,
                     height,
-                    tick: 0,
+                    screen_ms: 0,
                     color: false,
-                    icons: true,
+                    icons: Icons::V4,
                     light: false,
                     ms: 0,
                 };
                 for action in [
                     Action::Hidden,
+                    Action::Selected("very-long-profile-name".into()),
                     Action::Checking,
                     Action::Queued {
                         next: None,
@@ -585,7 +783,7 @@ mod tests {
                         to: "long-profile-name".into(),
                     },
                 ] {
-                    let rows = f.rows(&action, true);
+                    let rows = f.rows(&action, Power::Active);
                     assert!(rows.len() <= height.min(2));
                     assert!(
                         rows.iter()
@@ -593,7 +791,7 @@ mod tests {
                     );
                 }
                 assert!(
-                    f.rows(&Action::Checking, false)
+                    f.rows(&Action::Checking, Power::Hidden)
                         .iter()
                         .all(|row| !row.contains("no-sleep"))
                 );
@@ -626,13 +824,13 @@ mod tests {
                         let f = Frame {
                             width,
                             height: 1,
-                            tick: 0,
+                            screen_ms: 0,
                             color: true,
-                            icons: false,
+                            icons: Icons::Unicode,
                             light: true,
                             ms,
                         };
-                        for row in f.rows(action, true) {
+                        for row in f.rows(action, Power::Active) {
                             assert!(row.ends_with("\x1b[0m"));
                             let label = sgr.replace_all(&row, "").into_owned();
                             assert!(!label.contains(['\x1b', '\r', '\n']));
@@ -656,19 +854,69 @@ mod tests {
     }
 
     #[test]
+    fn uneven_wakeups_do_not_skip_the_star_after_a_late_switch() {
+        let start = Duration::from_millis(1202);
+        for (i, ms) in [1202, 1245, 1281, 1322, 1364, 1400, 1445]
+            .into_iter()
+            .enumerate()
+        {
+            let elapsed = action_ms(Duration::from_millis(ms), start);
+            assert_eq!(motion_frame(elapsed), i as u32);
+        }
+        assert_eq!(action_ms(Duration::ZERO, MOON_LEAD), 0);
+    }
+
+    #[test]
+    fn the_moon_never_resets_when_the_lower_row_changes() {
+        let strip = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+        let mut moons = HashSet::new();
+        let mut stars = HashSet::new();
+        for i in 0..FRAMES {
+            let ms = i as u64 * MOTION.as_millis() as u64;
+            let f = Frame {
+                width: 80,
+                height: 2,
+                screen_ms: ms + 480,
+                color: true,
+                icons: Icons::Motion,
+                light: true,
+                ms,
+            };
+            let rows = f.rows(&sample_switch(), Power::Active);
+            let selected = f.rows(&Action::Selected("3".into()), Power::Active);
+            assert_eq!(rows[0], selected[0]);
+            assert_eq!(rows[0], f.rows(&Action::Checking, Power::Active)[0]);
+            assert!(rows[0].ends_with("\x1b[38;2;158;206;106mno-sleep active\x1b[0m"));
+            let moon = strip.replace_all(&rows[0], "").chars().next().unwrap();
+            let star = strip.replace_all(&rows[1], "").chars().next().unwrap();
+            assert_eq!(moon as u32, 0xea40 + (i + 12) % FRAMES);
+            assert_eq!(star as u32, 0xea64 + i);
+            assert_eq!(
+                star,
+                strip.replace_all(&selected[1], "").chars().next().unwrap()
+            );
+            moons.insert(moon);
+            stars.insert(star);
+        }
+        assert_eq!((moons.len(), stars.len()), (36, 36));
+        assert_eq!(Icons::Motion.moon(PERIOD_MS), Icons::Motion.moon(0));
+        assert_eq!(Icons::Motion.star(PERIOD_MS), Icons::Motion.star(0));
+    }
+
+    #[test]
     fn full_clock_cycle() {
         let frames: Vec<_> = (0..=288)
             .map(|tick| {
                 Frame {
                     width: 80,
                     height: 10,
-                    tick,
-                    icons: true,
+                    screen_ms: tick * TICK.as_millis() as u64,
+                    icons: Icons::V4,
                     light: false,
                     ms: 0,
                     color: false,
                 }
-                .rows(&Action::Checking, true)
+                .rows(&Action::Checking, Power::Active)
             })
             .collect();
         assert_eq!(frames[0], frames[288]);
