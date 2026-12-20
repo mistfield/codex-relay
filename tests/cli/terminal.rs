@@ -265,6 +265,33 @@ fn repeated_queue_cycles_keep_the_same_hud() {
     assert_eq!(l.count(), 0);
 }
 #[test]
+fn rio_queue_turns_the_hourglass_between_account_checks() {
+    let l = Lab::new();
+    l.status(["five", "weekly", "weekly"]);
+    let mut p = Pty::start(
+        active(&l, &[])
+            .env("TERM_PROGRAM", "rio")
+            .env("CODEX_HUD_FONT", "motion")
+            .env("CODEX_RELAY_WAIT_POLL_SEC", "30"),
+    );
+    p.until("Wait? [y/N]");
+    p.key("y");
+    p.until("in queue");
+    let probes = l.activity("probes");
+    // The first turn spans poses 16..48. The next pour starts at U+E940.
+    let turn = p.until("\u{e940}");
+    let poses: std::collections::HashSet<_> = turn
+        .chars()
+        .filter(|c| ('\u{e920}'..='\u{e93f}').contains(c))
+        .collect();
+    assert!(poses.len() >= 24, "queue turn poses: {poses:?}");
+    assert_eq!(l.activity("probes"), probes);
+    p.interrupt();
+    p.finish(130);
+    assert!(l.activity("launches").is_empty());
+    assert_eq!(l.count(), 0);
+}
+#[test]
 fn queue_shows_distinct_reservations_and_updates_when_the_first_window_leaves() {
     let l = Lab::new();
     l.status(["timed", "timed", "weekly"]);
@@ -864,7 +891,7 @@ fn failed_power_request_never_gets_a_green_moon() {
 }
 
 #[test]
-fn rio_keeps_the_moon_and_star_in_motion_for_the_whole_switch() {
+fn rio_animates_the_hourglass_then_keeps_the_moon_and_star_in_motion() {
     let l = Lab::new();
     let out = Pty::start(
         l.cmd(&["--demo"])
@@ -875,6 +902,14 @@ fn rio_keeps_the_moon_and_star_in_motion_for_the_whole_switch() {
     .finish(0);
     let (check, switch) = out.split_once("switching  ").unwrap();
     assert!(check.contains(GREEN) && switch.contains(GREEN));
+    let glass = '\u{e910}'..='\u{ea2f}';
+    let poses: std::collections::HashSet<_> = check
+        .chars()
+        .filter(|c| glass.contains(c))
+        .map(|c| (c as u32 - 0xe910) % 48)
+        .collect();
+    assert!(poses.len() >= 40, "hourglass poses: {poses:?}");
+    assert!(!switch.chars().any(|c| glass.contains(&c)));
     assert!(!out.contains("\x1b[32m") && !out.contains('\u{e90c}'));
     for range in ['\u{ea40}'..='\u{ea63}', '\u{ea64}'..='\u{ea87}'] {
         let shapes: std::collections::HashSet<_> =

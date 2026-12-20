@@ -1,6 +1,6 @@
-"""Build CodexHUDMotion.ttf with fonttools. The original clock stays in v4."""
+"""Build CodexHUDMotion.ttf with fonttools. The classic icons stay in v4."""
 
-from math import cos, radians, sin, tau
+from math import cos, pi, radians, sin, sqrt, tau
 from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
@@ -10,6 +10,9 @@ from fontTools.ttLib import TTFont
 ROOT = Path(__file__).parent
 FAMILY = "CodexHUDMotion"
 FRAMES = 36
+POUR_FRAMES = 16
+TURN_FRAMES = 32
+GLASS_FRAMES = POUR_FRAMES + TURN_FRAMES
 
 
 def rotate(x, y, angle):
@@ -61,6 +64,77 @@ def star(phase):
     return pen.glyph()
 
 
+def hourglass(n):
+    pen = TTGlyphPen(None)
+    # The last step of the eased half-turn lands on the first pouring pose.
+    turn = max(0, (n - POUR_FRAMES) / TURN_FRAMES)
+    angle = -pi * turn**2 * (3 - 2 * turn)
+
+    def at(x, y):
+        # Even the outer rim control points fit at every angle at this size.
+        # Keep the glass rigid and rotate around the centre of the cell.
+        u, v = rotate(x, y, angle)
+        return round(500 + 0.98 * u), round(355 + 0.98 * v)
+
+    # Trace the outside clockwise and the open glass counterclockwise.
+    pen.moveTo(at(-270, 398))
+    for d in (1, -1):
+        pen.lineTo(at(270 * d, 398 * d))
+        pen.qCurveTo(at(310 * d, 398 * d), at(310 * d, 358 * d))
+        pen.qCurveTo(at(310 * d, 318 * d), at(270 * d, 318 * d))
+        pen.lineTo(at(264 * d, 318 * d))
+        pen.qCurveTo(at(264 * d, 170 * d), at(148 * d, 73 * d))
+        pen.qCurveTo(at(34 * d, 0), at(148 * d, -73 * d))
+        pen.qCurveTo(at(264 * d, -170 * d), at(264 * d, -318 * d))
+        pen.lineTo(at(270 * d, -318 * d))
+        pen.qCurveTo(at(310 * d, -318 * d), at(310 * d, -358 * d))
+        pen.qCurveTo(at(310 * d, -398 * d), at(270 * d, -398 * d))
+    pen.closePath()
+    pen.moveTo(at(197, 318))
+    for d in (1, -1):
+        pen.lineTo(at(-197 * d, 318 * d))
+        pen.qCurveTo(at(-197 * d, 200 * d), at(-105 * d, 122 * d))
+        pen.qCurveTo(at(-32 * d, 60 * d), at(-32 * d, 0))
+        pen.qCurveTo(at(-32 * d, -60 * d), at(-105 * d, -122 * d))
+        pen.qCurveTo(at(-197 * d, -200 * d), at(-197 * d, -318 * d))
+    pen.closePath()
+
+    # Scale by the square root so the sand area transfers at a steady rate.
+    # The full lower pile is exactly the first frame upside down.
+    progress = min(n / POUR_FRAMES, 1)
+    for d, fraction in ((1, 1 - progress), (-1, progress)):
+        if not fraction:
+            continue
+        size = sqrt(fraction)
+        w = d * 151 * size
+        base = 54 + 194 * size if d == 1 else -248
+        tip = base - d * 194 * size
+        pen.moveTo(at(-w, base))
+        if d == 1 and progress > 0:
+            pen.qCurveTo(at(0, base - 22 * sin(pi * progress)), at(w, base))
+        else:
+            pen.lineTo(at(w, base))
+        pen.qCurveTo(at(0.74 * w, tip + d * 83 * size), at(0, tip))
+        pen.qCurveTo(at(-0.74 * w, tip + d * 83 * size), at(-w, base))
+        pen.closePath()
+
+    # Each grain accelerates until it reaches the rising pile.
+    for start in range(1, POUR_FRAMES, 4):
+        if n < start:
+            break
+        y = 28 - 5 * (n - start + 1) ** 2
+        if y <= -248 + 194 * sqrt(progress) + 22:
+            continue
+        pen.moveTo(at(0, y + 22))
+        pen.qCurveTo(at(22, y + 22), at(22, y - 22), at(0, y - 22))
+        pen.qCurveTo(at(-22, y - 22), at(-22, y + 22), at(0, y + 22))
+        pen.closePath()
+    if 4 < n < POUR_FRAMES:
+        t = (n - 4) / (POUR_FRAMES - 4)
+        sparkle(pen, 846, 396 + 90 * t, 105 * sin(pi * t) ** 2, 0.25 * sin(tau * t))
+    return pen.glyph()
+
+
 def build():
     with TTFont(ROOT / "CodexHUDv4.ttf") as original:
         glyph = original["glyf"][original.getBestCmap()[0xE90C]]
@@ -77,12 +151,19 @@ def build():
             key = f"{name}{n:02}"
             glyphs[key] = shape
             mapping[base + n] = key
+    # Repeat the hourglass across the old clock range. Both versions of
+    # Relay can use the same code points with either Rio symbol map.
+    for n in range(GLASS_FRAMES):
+        glyphs[f"hourglass{n:02}"] = hourglass(n)
+    for n in range(288):
+        mapping[0xE910 + n] = f"hourglass{n % GLASS_FRAMES:02}"
     # Older shells still request the 12 v4 moon positions after Rio reloads.
     for i in range(12):
         mapping[0xE900 + i] = mapping[0xEA40 + 3 * i]
     mapping[0xE90C] = mapping[0xEA40]
 
     font = FontBuilder(1000, isTTF=True)
+    font.font["head"].fontRevision = 1.2
     font.setupGlyphOrder(list(glyphs))
     font.setupCharacterMap(mapping)
     font.setupGlyf(glyphs)
@@ -96,7 +177,7 @@ def build():
         "uniqueFontIdentifier": FAMILY + "-Regular",
         "fullName": FAMILY + " Regular",
         "psName": FAMILY + "-Regular",
-        "version": "Version 1.0",
+        "version": "Version 1.2",
     })
     font.setupOS2(sTypoAscender=1020, sTypoDescender=-300, usWinAscent=1020, usWinDescent=300)
     font.setupPost(isFixedPitch=1)

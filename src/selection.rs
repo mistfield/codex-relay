@@ -206,7 +206,8 @@ fn wait(
             }
             external_check = Instant::now() + Duration::from_secs(3);
         }
-        runtime::pause(deadline.saturating_duration_since(Instant::now()).min(TICK))?;
+        // The HUD can draw intermediate poses between queue checks.
+        hud.hold_until(deadline.min(Instant::now() + TICK))?;
     }
     Ok(())
 }

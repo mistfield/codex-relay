@@ -19,6 +19,9 @@ use unicode_width::UnicodeWidthStr;
 
 pub const TICK: Duration = Duration::from_millis(125);
 const MOTION: Duration = Duration::from_millis(40);
+// Keep these counts in sync with assets/build_motion.py.
+const POUR_FRAMES: u32 = 16;
+const TURN_FRAMES: u32 = 32;
 const FRAMES: u32 = 36;
 const PERIOD_MS: u64 = FRAMES as u64 * MOTION.as_millis() as u64;
 const REVEAL: Duration = Duration::from_millis(280);
@@ -68,6 +71,16 @@ enum Action {
         from: String,
         to: String,
     },
+}
+
+impl Action {
+    fn cadence(&self) -> Duration {
+        if matches!(self, Self::Queued { .. }) {
+            TICK
+        } else {
+            MOTION
+        }
+    }
 }
 
 fn queue_label(
@@ -163,8 +176,9 @@ impl Icons {
         }
     }
 
-    fn clock(self, ms: u64) -> char {
-        let tick = ms / TICK.as_millis() as u64;
+    // Motion repeats 48 hourglass poses across the 288 classic clock slots.
+    // An older symbol map still draws a valid dial for every tick.
+    fn clock(self, tick: u64) -> char {
         if self == Self::Unicode {
             ['◷', '◶', '◵', '◴'][tick as usize % 4]
         } else {
@@ -177,10 +191,40 @@ fn motion_frame(ms: u64) -> u32 {
     ((ms % PERIOD_MS) / MOTION.as_millis() as u64) as u32
 }
 
+// Return the current pose and time left in it from the same sample. A late
+// wakeup shortens the next wait instead of shifting the rest of the cycle.
+fn frame_at(elapsed: Duration, period: Duration) -> (u64, Duration) {
+    let tick = elapsed.as_nanos() / period.as_nanos();
+    let offset = elapsed.as_nanos() % period.as_nanos();
+    (tick as u64, period - Duration::from_nanos(offset as u64))
+}
+
+fn hourglass(elapsed: Duration, queued: bool) -> (u64, Duration) {
+    // Only the turn needs the faster cadence. A queue cycle is still 2 s
+    // of falling sand followed by a 1 s turn, including fractional ticks.
+    let (pour, turn) = if queued {
+        (TICK, TICK / 4)
+    } else {
+        (MOTION, MOTION / 2)
+    };
+    let drain = pour * POUR_FRAMES;
+    let cycle = drain + turn * TURN_FRAMES;
+    let (round, left) = frame_at(elapsed, cycle);
+    let phase = cycle - left;
+    let base = round * u64::from(POUR_FRAMES + TURN_FRAMES);
+    if phase < drain {
+        let (frame, delay) = frame_at(phase, pour);
+        (base + frame, delay)
+    } else {
+        let (frame, delay) = frame_at(phase - drain, turn);
+        (base + u64::from(POUR_FRAMES) + frame, delay)
+    }
+}
+
 // Quantize both timestamps before subtracting them. A switch can start
 // between ticks and must not make the star repeat or skip the next pose.
-fn action_ms(screen: Duration, start: Duration) -> u64 {
-    let tick = MOTION.as_millis();
+fn action_ms(screen: Duration, start: Duration, cadence: Duration) -> u64 {
+    let tick = cadence.as_millis();
     let steps = (screen.as_millis() / tick).saturating_sub(start.as_millis() / tick);
     (steps * tick) as u64
 }
@@ -190,6 +234,7 @@ struct Frame {
     height: usize,
     // The moon keeps its phase across actions. The lower row starts its own sweep.
     screen_ms: u64,
+    clock_tick: u64,
     color: bool,
     icons: Icons,
     light: bool,
@@ -273,14 +318,21 @@ impl Frame {
                 rows.push(line(star, &label, short, 36));
             }
         } else if !matches!(action, Action::Hidden) {
-            let clock = self.icons.clock(self.screen_ms);
+            let clock = self.icons.clock(self.clock_tick);
+            let waiting = |text: &str, short: &str, sweep| {
+                if self.light {
+                    light::waiting(with_icon.then_some(clock), &fit(text, short), sweep)
+                } else {
+                    line(clock, text, short, 33)
+                }
+            };
             if let Action::Queued { next, low_balance } = action {
                 let label = queue_label(next.as_ref(), Local::now(), available, *low_balance);
-                rows.push(line(clock, &label, "in queue", 33));
-            } else if self.light && with_icon && "checking accounts".width() <= available {
-                rows.push(light::checking(clock, self.ms));
+                rows.push(waiting(&label, "in queue", None));
             } else {
-                rows.push(line(clock, "checking accounts", "checking", 33));
+                let label = "checking accounts";
+                let sweep = (with_icon && label.width() <= available).then_some(self.ms);
+                rows.push(waiting(label, "checking", sweep));
             }
         }
         rows
@@ -315,6 +367,7 @@ pub struct Status {
     unavailable: bool,
     since: Instant,
     screen_started: Instant,
+    next_frame: Instant,
     grace: Option<Grace>,
     previous: Option<(usize, usize, Vec<String>)>,
     settle_title: Option<(Instant, String)>,
@@ -347,6 +400,7 @@ impl Status {
             unavailable: false,
             since: now,
             screen_started: now,
+            next_frame: now,
             grace: None,
             previous: None,
             settle_title: None,
@@ -432,18 +486,8 @@ impl Status {
         }
     }
 
-    // Schedule from the start of the screen. Drawing time and timer slack
-    // would otherwise accumulate and skip a pose every few frames.
     fn until_next_frame(&self) -> Duration {
-        let cadence = if (self.light || self.icons == Icons::Motion)
-            && !matches!(self.action, Action::Queued { .. })
-        {
-            MOTION
-        } else {
-            TICK
-        };
-        let offset = self.screen_started.elapsed().as_nanos() % cadence.as_nanos();
-        cadence - Duration::from_nanos(offset as u64)
+        self.next_frame.saturating_duration_since(Instant::now())
     }
 
     // Only the owner of the terminal writes frames. The result channel wakes
@@ -527,16 +571,33 @@ impl Status {
             && matches!(action, Action::Checking);
         let screen = now.duration_since(self.screen_started);
         let reveal = if lead { since + MOON_LEAD } else { since };
+        let (clock_tick, delay) = if self.icons == Icons::Motion
+            && matches!(action, Action::Checking | Action::Queued { .. })
+            && width > 13
+            && now >= reveal
+        {
+            hourglass(now - reveal, matches!(action, Action::Queued { .. }))
+        } else {
+            let cadence = if self.light || self.icons == Icons::Motion {
+                action.cadence()
+            } else {
+                TICK
+            };
+            (frame_at(screen, TICK).0, frame_at(screen, cadence).1)
+        };
+        self.next_frame = now + delay;
         let frame = Frame {
             width,
             height: if self.inline { 1 } else { height },
             screen_ms: screen.as_millis() as u64,
+            clock_tick,
             color: self.color,
             icons: self.icons,
             light: self.light,
             ms: action_ms(
                 screen,
                 reveal.saturating_duration_since(self.screen_started),
+                action.cadence(),
             ),
         };
         let mut rows = frame.rows(action, power);
@@ -578,16 +639,16 @@ impl Status {
         self.action = Action::Hidden;
     }
 
-    fn hold_until(&mut self, end: Instant) -> Result<()> {
-        loop {
-            let remaining = end.saturating_duration_since(Instant::now());
-            let delay = self.until_next_frame();
-            if !self.visible() || remaining <= delay {
-                return pause(remaining);
+    pub fn hold_until(&mut self, end: Instant) -> Result<()> {
+        // A frame due at the boundary belongs to the next action.
+        while self.visible() && self.next_frame < end {
+            pause(self.until_next_frame())?;
+            if Instant::now() >= end {
+                return Ok(());
             }
-            pause(delay)?;
             self.draw();
         }
+        pause(end.saturating_duration_since(Instant::now()))
     }
 
     pub fn finish_preparation(&mut self, account: &str) -> Result<()> {
@@ -642,6 +703,17 @@ fn sample_switch() -> Action {
     }
 }
 
+// Let the preview show one whole turn. A real launch never waits for it.
+fn demo_check(hud: &mut Status, duration: Duration) -> Result<()> {
+    hud.checking();
+    let duration = if hud.icons == Icons::Motion {
+        MOON_LEAD + MOTION * (POUR_FRAMES + 1) + (MOTION / 2) * TURN_FRAMES
+    } else {
+        duration
+    };
+    hud.hold_until(hud.screen_started + duration)
+}
+
 pub fn demo_start() -> Result<i32> {
     let mut hud = Status::new(true, false, "~".into());
     if !hud.enabled {
@@ -655,8 +727,7 @@ pub fn demo_start() -> Result<i32> {
         auto: true,
         route: None,
     });
-    hud.checking();
-    hud.hold_until(hud.screen_started + Duration::from_millis(1200))?;
+    demo_check(&mut hud, Duration::from_millis(1200))?;
     hud.awake = true;
     hud.confirm("12")?;
     Ok(0)
@@ -669,6 +740,7 @@ pub fn demo(queue: bool) -> Result<i32> {
             width: 80,
             height: 2,
             screen_ms: 0,
+            clock_tick: 0,
             color: false,
             icons: Icons::Unicode,
             light: false,
@@ -705,14 +777,13 @@ fn play_demo(mut hud: Status, queue: bool) -> Result<i32> {
     if hud.direct {
         title("codex · 2 · web");
     }
-    hud.checking();
-    hud.hold_until(Instant::now() + Duration::from_millis(1350))?;
+    demo_check(&mut hud, Duration::from_millis(1350))?;
     if queue {
         hud.queued(
-            Some(&((Local::now().timestamp() + 2) as f64, "3".into())),
+            Some(&((Local::now().timestamp() + 3) as f64, "3".into())),
             false,
         );
-        hud.hold_until(Instant::now() + Duration::from_millis(1800))?;
+        hud.hold_until(hud.since + Duration::from_secs(3))?;
     }
     hud.show(sample_switch());
     hud.hold_until(Instant::now() + Duration::from_millis(1850))?;
@@ -757,6 +828,7 @@ mod tests {
                     width,
                     height,
                     screen_ms: 0,
+                    clock_tick: 0,
                     color: false,
                     icons: Icons::V4,
                     light: false,
@@ -825,6 +897,7 @@ mod tests {
                             width,
                             height: 1,
                             screen_ms: 0,
+                            clock_tick: 0,
                             color: true,
                             icons: Icons::Unicode,
                             light: true,
@@ -860,10 +933,10 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let elapsed = action_ms(Duration::from_millis(ms), start);
+            let elapsed = action_ms(Duration::from_millis(ms), start, MOTION);
             assert_eq!(motion_frame(elapsed), i as u32);
         }
-        assert_eq!(action_ms(Duration::ZERO, MOON_LEAD), 0);
+        assert_eq!(action_ms(Duration::ZERO, MOON_LEAD, MOTION), 0);
     }
 
     #[test]
@@ -877,6 +950,7 @@ mod tests {
                 width: 80,
                 height: 2,
                 screen_ms: ms + 480,
+                clock_tick: 0,
                 color: true,
                 icons: Icons::Motion,
                 light: true,
@@ -904,6 +978,82 @@ mod tests {
     }
 
     #[test]
+    fn checking_and_queue_share_one_tint_even_in_narrow_panes() {
+        let queue = Action::Queued {
+            next: None,
+            low_balance: false,
+        };
+        let apricot = "\x1b[38;2;255;181;112m";
+        for width in [10, 16, 80] {
+            let mut frame = Frame {
+                width,
+                height: 1,
+                screen_ms: 360,
+                clock_tick: 9,
+                color: true,
+                icons: Icons::Motion,
+                light: true,
+                ms: 360,
+            };
+            let check = frame.rows(&Action::Checking, Power::Hidden);
+            let wait = frame.rows(&queue, Power::Hidden);
+            assert!(check[0].starts_with(apricot) && wait[0].starts_with(apricot));
+            assert_eq!(check[0].matches("\x1b[38;").count() > 1, width == 80);
+            assert_eq!(wait[0].matches("\x1b[38;").count(), 1);
+            frame.light = false;
+            assert!(frame.rows(&queue, Power::Hidden)[0].starts_with("\x1b[33m"));
+            frame.color = false;
+            assert_eq!(
+                wait[0],
+                format!("{apricot}{}\x1b[0m", frame.rows(&queue, Power::Hidden)[0])
+            );
+        }
+    }
+
+    #[test]
+    fn hourglass_keeps_the_pour_speed_and_uses_all_32_turn_poses() {
+        let queue = Action::Queued {
+            next: None,
+            low_balance: false,
+        };
+        for (action, pour, turn, period) in [
+            (Action::Checking, MOTION, Duration::from_millis(20), 1280),
+            (queue, TICK, Duration::from_micros(31_250), 3000),
+        ] {
+            let queued = matches!(action, Action::Queued { .. });
+            let mut elapsed = Duration::ZERO;
+            for i in 0..=288 {
+                if i % 48 == 0 {
+                    assert_eq!(elapsed, Duration::from_millis(i / 48 * period));
+                }
+                let (clock_tick, delay) = hourglass(elapsed, queued);
+                assert_eq!(delay, if i % 48 < 16 { pour } else { turn });
+                let late = Duration::from_millis(3);
+                assert_eq!(
+                    hourglass(elapsed + late, queued),
+                    (clock_tick, delay - late)
+                );
+                let frame = Frame {
+                    width: 80,
+                    height: 1,
+                    screen_ms: 1351 + elapsed.as_millis() as u64,
+                    clock_tick,
+                    icons: Icons::Motion,
+                    light: false,
+                    color: false,
+                    ms: elapsed.as_millis() as u64,
+                };
+                let rows = frame.rows(&action, Power::Hidden);
+                let (icon, label) = rows[0].split_once("  ").unwrap();
+                assert_eq!(icon.width(), 1);
+                assert_eq!(icon.chars().next().unwrap() as u64, 0xe910 + i % 288);
+                assert!(label.starts_with("in queue") || label == "checking accounts");
+                elapsed += delay;
+            }
+        }
+    }
+
+    #[test]
     fn full_clock_cycle() {
         let frames: Vec<_> = (0..=288)
             .map(|tick| {
@@ -911,6 +1061,7 @@ mod tests {
                     width: 80,
                     height: 10,
                     screen_ms: tick * TICK.as_millis() as u64,
+                    clock_tick: tick,
                     icons: Icons::V4,
                     light: false,
                     ms: 0,

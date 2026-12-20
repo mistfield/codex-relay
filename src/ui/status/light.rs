@@ -7,8 +7,8 @@ use unicode_width::UnicodeWidthStr;
 type Rgb = [u8; 3];
 
 const LEAF: Rgb = [158, 206, 106];
-const AMBER: Rgb = [224, 175, 104];
-const HONEY: Rgb = [255, 239, 189];
+const APRICOT: Rgb = [255, 181, 112];
+const HONEY: Rgb = [255, 230, 174];
 const SKY: Rgb = [125, 207, 255];
 const MINT: Rgb = [186, 255, 244];
 const LILAC: Rgb = [187, 154, 247];
@@ -54,20 +54,32 @@ fn sparkle(out: &mut String, icon: char, ms: u64) {
     let _ = write!(out, "{icon}  ");
 }
 
-/// A single soft glint sweeps the label. Idle sections use one SGR sequence.
-pub(super) fn checking(icon: char, ms: u64) -> String {
-    let head = (ms % 1150) as f32 / 29. - 4.5;
-    let mut out = String::with_capacity(220);
-    let mut last = AMBER;
-    ink(&mut out, last);
-    let _ = write!(out, "{icon}  ");
-    for (i, ch) in "checking accounts".chars().enumerate() {
-        let next = mix(AMBER, HONEY, glow(head - i as f32, 4.5));
-        if next != last {
-            ink(&mut out, next);
-            last = next;
+/// Keep the hourglass the same colour through the handoff to the queue.
+/// Only the full checking label gets a glint, so the timer stays steady.
+pub(super) fn waiting(icon: Option<char>, label: &str, sweep_ms: Option<u64>) -> String {
+    let capacity = if sweep_ms.is_some() {
+        220
+    } else {
+        label.len() + 32
+    };
+    let mut out = String::with_capacity(capacity);
+    ink(&mut out, APRICOT);
+    if let Some(icon) = icon {
+        let _ = write!(out, "{icon}  ");
+    }
+    if let Some(ms) = sweep_ms {
+        let head = (ms % 1150) as f32 / 29. - 4.5;
+        let mut last = APRICOT;
+        for (i, ch) in label.chars().enumerate() {
+            let next = mix(APRICOT, HONEY, glow(head - i as f32, 4.5));
+            if next != last {
+                ink(&mut out, next);
+                last = next;
+            }
+            out.push(ch);
         }
-        out.push(ch);
+    } else {
+        out.push_str(label);
     }
     out.push_str("\x1b[0m");
     out
