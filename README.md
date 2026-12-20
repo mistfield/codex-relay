@@ -1,17 +1,17 @@
 # Codex Relay
 
-[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Limits](#read-the-limits-view) · [Configuration](#configuration)
+[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Limits](#read-the-limits-view) · [Configuration](#configuration) · [Update](#update-or-uninstall)
 
 **Codex Relay** is a macOS launcher for [Codex CLI](https://github.com/openai/codex) written in Rust. Run `codex` to start on an available profile, `codex acc ls` to see usage limits and `codex resume` to find a conversation across profiles.
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/status.svg">
-  <img src="docs/status.gif" alt="Relay checks profiles, shows the switch from 2 to 3, then updates the terminal title to codex · 3 · web.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/status.png">
+  <img src="docs/status.gif" alt="An apricot hourglass turns as Relay checks profiles. An arrow shows the switch from 2 to 3, then the title changes to codex · 3 · web.">
 </picture>
 </p>
 
-The arrow shows a switch from profile 2 to profile 3. If a profile hits a usage limit, Relay can open a **new chat** on another profile with the saved conversation.
+If a profile hits a usage limit, Relay can open a **new chat** on another profile with the saved conversation. The demo shows the profile check and the switch from **2** to **3**.
 
 **History sharing is off by default.** Enable [`share_history`](#configuration) only for profiles allowed to access the same project and conversation.
 
@@ -27,7 +27,7 @@ source "$HOME/.local/bin/codex-relay.zsh"
 codex --demo
 ```
 
-All three demos run offline and leave your accounts and sleep settings untouched. Try `codex --demo start` for profile selection or `codex --demo queue` for the countdown.
+All three demos run offline with sample profiles and leave your accounts and sleep settings untouched. Relay uses standard Unicode symbols by default. For the animated icons in the recordings, see [Rio and Kitty](#rio-and-kitty).
 
 <details>
 <summary><strong>Watch startup and the queue</strong></summary>
@@ -37,20 +37,18 @@ All three demos run offline and leave your accounts and sleep settings untouched
 <p>
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/start.png">
-  <img src="docs/start.gif" alt="The clock changes to a star and the second line reads account 12 selected.">
+  <img src="docs/start.gif" alt="The hourglass gives way to two stars as Relay selects account 12.">
 </picture>
 </p>
 
-**`codex --demo queue`** shows the next reset in local time, a countdown and the profile expected to become available.
+**`codex --demo queue`** shows the next reset in local time and the profile expected to become available. The hourglass slows to one turn every three seconds. The countdown beside it shows the time until the reset.
 
 <p>
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/queue.png">
-  <img src="docs/queue.gif" alt="The countdown runs down for profile 3, then Relay shows the switch from 2 to 3.">
+  <img src="docs/queue.gif" alt="An hourglass turns over beside the countdown, then Relay switches from profile 2 to profile 3.">
 </picture>
 </p>
-
-The GIFs use terminal output from Relay 1.3.0 with sample profiles. See [Rio and Kitty](#rio-and-kitty) for the animated icons.
 
 </details>
 
@@ -132,7 +130,7 @@ With `share_history` enabled, Relay checks profiles and prepares the transcript 
 
 The same rules apply when `resume` automatically transfers a conversation because its owner is unavailable. Fresh launches, native resumes and explicitly selected profiles such as `codex 2 resume <ID>` keep their usual behavior. The part count measures the transcript the new chat will read and excludes command output.
 
-When you launch directly in Rio or Kitty, profile checks run during the animation. The check appears for at least 0.76 seconds and the result for another 0.8 seconds.
+On a normal launch in Rio or Kitty, Relay starts checking profiles during the 0.76-second intro. It shows the result for 0.8 seconds once the intro and checks finish, even if the hourglass is still turning.
 
 If you join the queue, each waiting window shows the next reset for its own place in line. Relay checks again before launching because another profile may become available sooner. Without a known reset time, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message.
 
@@ -214,12 +212,25 @@ Arrange windows yourself. Relay leaves their positions and Spaces alone. Upgradi
 
 ### Rio and Kitty
 
-Relay works with standard Unicode symbols. For the animated icons shown in the demos, install the optional fonts. You can keep your terminal palette and Codex syntax theme.
+The green moon beside `no-sleep active` confirms sleep protection. In Rio, an apricot hourglass marks a profile check or a wait in the queue. Two stars appear when Relay selects a profile or switches to another one. You can keep your terminal palette and Codex theme.
 
-- **Rio** — install [CodexHUDMotion.ttf](assets/CodexHUDMotion.ttf) and [CodexHUDv4.ttf](assets/CodexHUDv4.ttf) in `~/Library/Fonts`. Merge the [Rio example](examples/rio.toml) into `~/.config/rio/config.toml`. Preserve existing `env-vars` and `[fonts]` entries. Restart Rio and try `codex --demo start`. The moon and stars each cycle through 36 frames. The clock uses CodexHUDv4.
-- **Kitty** — install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf), add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty for the classic moon and clock.
+**Rio** uses one optional font, [CodexHUDMotion.ttf](assets/CodexHUDMotion.ttf). Run these commands from the checkout to install or replace it.
 
-`no-sleep mode …` means Relay is waiting for macOS. A green `no-sleep active` confirms protection. If the request fails, Relay shows `no-sleep off`. Check the current setting with `codex nosleep status`.
+```sh
+mkdir -p "$HOME/Library/Fonts"
+install -m 644 assets/CodexHUDMotion.ttf "$HOME/Library/Fonts/"
+```
+
+Edit `~/.config/rio/config.toml` using the [Rio example](examples/rio.toml).
+
+- **First setup** — add `CODEX_HUD_FONT=motion` to the top-level `env-vars` list and the three ranges to `symbol-map` under `[fonts]`. Keep your other entries.
+- **Upgrading from the round clock** — change the font for the existing `E910`–`EA30` range from `CodexHUDv4` to `CodexHUDMotion`. All three ranges now use the same font.
+
+Restart Rio and run `codex --demo queue`. The font includes 16 frames of falling sand and 32 for the turn.
+
+**Kitty** keeps the classic moon and clock. Install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf), add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty.
+
+`no-sleep mode …` means Relay is waiting for macOS. If the request fails, Relay shows `no-sleep off`. Check the current setting with `codex nosleep status`.
 
 <details>
 <summary><strong>Missing colors or icons?</strong></summary>
@@ -254,7 +265,9 @@ git pull --ff-only
 ./install.sh check
 ```
 
-New launches use the update immediately. Running windows keep the previous version. Check with `codex --relay-version` and try `codex --demo` in another tab.
+New launches use the update immediately. Running sessions keep the previous version. Check with `codex --relay-version` in another tab.
+
+**Updating to 1.3.1 in Rio?** The installer leaves fonts and terminal settings untouched. For the hourglass, [replace the motion font and update the symbol map](#rio-and-kitty), then try `codex --demo queue`.
 
 To uninstall, turn off any manual protection with `codex nosleep off`, remove the `source` line from `~/.zshrc`, then run `./install.sh uninstall`. Open a fresh tab. Profiles and conversations remain on disk.
 

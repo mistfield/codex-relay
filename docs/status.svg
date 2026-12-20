@@ -10,7 +10,10 @@
       .switch { animation: change 4s steps(1, end) infinite }
       .route { animation: route 4s steps(1, end) infinite }
       .final { animation: done 4s steps(1, end) infinite }
-      .hand { animation: tick 3s steps(24) infinite; transform-origin: 43px 148px }
+      .glass { animation: turn 1.28s cubic-bezier(.3333, 0, .6667, 1) infinite; transform-origin: 43px 148px }
+      .sand { transform-box: fill-box; transform-origin: center bottom; animation: drain 1.28s linear infinite }
+      .pile { animation-name: fill }
+      .grain { animation: fall .16s ease-in infinite, flow 1.28s steps(1) infinite }
       .moon { transform-origin: 41px 96px; animation: sway 1.44s ease-in-out infinite }
       .twinkle, .spark { transform-box: fill-box; transform-origin: center }
       .twinkle { animation: twinkle 1.44s ease-in-out infinite }
@@ -25,7 +28,11 @@
     @keyframes change { 0%, 100% { opacity: 0 } 33.75% { opacity: 1 } }
     @keyframes route { 0%, 80%, 100% { opacity: 0 } 33.75% { opacity: 1 } }
     @keyframes done { 0%, 100% { opacity: 0 } 80% { opacity: 1 } }
-    @keyframes tick { to { transform: rotate(360deg) } }
+    @keyframes turn { 0%, 50% { transform: rotate(0) } 100% { transform: rotate(180deg) } }
+    @keyframes drain { 0% { transform: scale(1) } 37.5% { transform: scale(.5) } 50%, 100% { transform: scale(0) } }
+    @keyframes fill { 0% { transform: scale(0) } 12.5% { transform: scale(.5) } 50%, 100% { transform: scale(1) } }
+    @keyframes flow { 0% { opacity: 1 } 50%, 100% { opacity: 0 } }
+    @keyframes fall { from { transform: translateY(-1px) } to { transform: translateY(5px) } }
     @keyframes sway {
       0%, 100% { transform: translateY(.7px); fill: #c6f19a }
       25% { transform: translateY(-1.2px) rotate(-8deg) }
@@ -53,7 +60,7 @@
     <clipPath id="letters"><text x="80" y="157">checking accounts</text></clipPath>
     <clipPath id="track"><rect x="299" y="146.5" width="121" height="3" rx="1.5"/></clipPath>
     <linearGradient id="honey">
-      <stop stop-color="#e0af68"/><stop offset=".5" stop-color="#ffefbd"/><stop offset="1" stop-color="#e0af68"/>
+      <stop stop-color="#ffb570"/><stop offset=".5" stop-color="#ffe6ae"/><stop offset="1" stop-color="#ffb570"/>
     </linearGradient>
     <linearGradient id="light">
       <stop stop-color="#bb9af7" stop-opacity="0"/><stop offset=".47" stop-color="#7dcfff"/>
@@ -78,12 +85,13 @@
     <text x="80" y="106">no-sleep active</text>
   </g>
   <g class="check">
-    <g stroke="#e0af68" stroke-width="2.5" fill="none" stroke-linecap="round">
-      <circle cx="43" cy="148" r="11"/>
-      <path d="M43 148l-5 -3"/>
-      <path class="hand" d="M43 148v-8"/>
+    <g class="glass" fill="#ffb570">
+      <path transform="translate(27.512 159.36) scale(.032 -.032)" d="M214 753H754Q794 753 794 713Q794 673 754 673H748Q748 525 632 428Q518 355 632 282Q748 185 748 37H754Q794 37 794 -3Q794 -43 754 -43H214Q174 -43 174 -3Q174 37 214 37H220Q220 185 336 282Q450 355 336 428Q220 525 220 673H214Q174 673 174 713Q174 753 214 753ZM681 673H287Q287 555 379 477Q452 415 452 355Q452 295 379 233Q287 155 287 37H681Q681 155 589 233Q516 295 516 355Q516 415 589 477Q681 555 681 673Z"/>
+      <path class="sand" d="M38.17 140.06H47.83Q46.58 143.62 43 146.27Q39.42 143.62 38.17 140.06Z"/>
+      <path class="sand pile" d="M38.17 155.94H47.83Q46.58 152.38 43 149.73Q39.42 152.38 38.17 155.94Z"/>
+      <circle class="grain" cx="43" cy="148" r=".7"/>
     </g>
-    <text x="80" y="157" fill="#e0af68">checking accounts</text>
+    <text x="80" y="157" fill="#ffb570">checking accounts</text>
     <g clip-path="url(#letters)">
       <rect class="glint" x="-76" y="126" width="156" height="42" fill="url(#honey)"/>
     </g>
