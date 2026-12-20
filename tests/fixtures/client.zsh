@@ -16,6 +16,7 @@ if [[ "${1:-} ${2:-}" == 'app-server --stdio' ]]; then
   account='{"type":"chatgpt","email":"test'$id'@example.org","planType":"plus"}'
   short=0 week=22 allowed=true reset=null
   case $mode in
+    usage:*) IFS=: read -r label short week reset <<< "$mode" ;;
     five) short=100 ;;
     timed) short=100; reset=${TEST_RESET_AT:?} ;;
     weekly) week=100 ;;

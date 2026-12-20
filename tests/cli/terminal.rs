@@ -345,6 +345,115 @@ fn queued_handoff_shows_a_real_reset_and_resumes_in_the_same_screen() {
     assert_eq!(l.count(), 0);
 }
 #[test]
+fn long_transfer_shares_the_unused_balance_and_wakes_on_an_earlier_release() {
+    let l = Lab::new();
+    l.shared();
+    l.emit(
+        1,
+        SID1,
+        &[meta(SID1, &l.web), user(&"x".repeat(228_005)), denial()],
+    );
+    let reset = chrono::Local::now() + chrono::Duration::minutes(20);
+    l.remaining(2, 4, 22, reset.timestamp());
+    let busy = l.lock("3", json!({}));
+    let mut p = Pty::start(&mut active(&l, &["1"]));
+    let frame = p.until("in queue · next reset");
+    assert!(frame.contains("account 2") && frame.contains(&reset.format("%H:%M:%S").to_string()));
+    assert!(frame.contains("need >5% (5h)"));
+    assert_eq!(l.activity("launches"), ["1"]);
+    let lease: Value =
+        serde_json::from_str(&read(l.locks.join(format!("{}.json", p.process.id())))).unwrap();
+    assert_eq!(lease["reserved_account"], "2");
+    assert_eq!(lease["long_history"], true);
+    assert_eq!(lease["requested_session_id"], SID1);
+
+    // A manual client can use the balance now. The waiter keeps its place
+    // for an eligible account even if its forecast was for a different one.
+    l.put("probe-1", "five");
+    assert!(
+        l.run(&["acc", "ls"], 0)
+            .lines()
+            .any(|line| line.trim_start().starts_with('2') && line.contains("READY"))
+    );
+    l.run(&["2", "quick question"], 0);
+    assert_eq!(l.activity("launches"), ["1", "2"]);
+    fs::remove_file(busy).unwrap();
+    let out = p.finish(0);
+    assert!(out.contains("switching  1 → 3") && !out.contains("switching  1 → 2"));
+    assert_eq!(l.activity("launches"), ["1", "2", "3"]);
+    assert_eq!(l.notes().len(), 1);
+    assert!(l.argv("3").last().unwrap().contains("part-0020.md"));
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
+fn a_queued_transfer_can_return_to_the_owner_without_leaving_a_snapshot() {
+    let l = Lab::new();
+    l.shared();
+    let source = l.log(1, SID1, "Long", &l.web);
+    fs::write(
+        source,
+        records(&[meta(SID1, &l.web), user(&"q".repeat(180_000))]),
+    )
+    .unwrap();
+    let busy = l.lock("1", json!({}));
+    l.remaining(1, 3, 16, 0);
+    l.remaining(2, 5, 80, 0);
+    l.put("probe-3", "weekly");
+    let mut p = Pty::start(&mut active(&l, &["resume", SID1, "extra"]));
+    assert!(p.until("Wait? [y/N]").contains("Auto-switch needs >5%"));
+    p.key("y");
+    p.until("in queue");
+    fs::remove_file(busy).unwrap();
+    let out = p.finish(0);
+    assert!(!out.contains("switching"));
+    assert_eq!(l.activity("launches"), ["1"]);
+    assert_eq!(&l.argv("1")[1..], ["resume", SID1, "extra"]);
+    assert!(l.notes().is_empty());
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
+fn a_long_transfer_rechecks_the_balance_and_cleans_up_on_cancel() {
+    for cancel in [false, true] {
+        let l = Lab::new();
+        l.shared();
+        l.emit(
+            1,
+            SID1,
+            &[meta(SID1, &l.web), user(&"q".repeat(180_000)), denial()],
+        );
+        l.remaining(2, 5, 30, 0);
+        l.put("probe-3", "weekly");
+        let mut p = Pty::start(active(&l, &["1"]).env("CODEX_RELAY_WAIT_POLL_SEC", "1"));
+        p.until("in queue · waiting for >5% left (5h)");
+        assert_eq!(l.activity("launches"), ["1"]);
+        if cancel {
+            p.interrupt();
+            p.finish(130);
+            assert!(l.notes().is_empty());
+        } else {
+            let mut source = fs::OpenOptions::new()
+                .append(true)
+                .open(l.rollout(1, SID1))
+                .unwrap();
+            writeln!(source, "{}", user("Late correction while waiting")).unwrap();
+            l.remaining(2, 80, 30, 0);
+            p.finish(0);
+            assert_eq!(l.activity("launches"), ["1", "2"]);
+            assert_eq!(l.notes().len(), 1);
+            assert_eq!(
+                read(&l.notes()[0])
+                    .matches("Late correction while waiting")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(l.count(), 0);
+    }
+}
+
+#[test]
 fn client_left_in_synchronized_output_gets_reset() {
     let l = Lab::new();
     l.shared();

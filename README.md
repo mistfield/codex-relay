@@ -83,6 +83,14 @@ For an exact title, start with `codex web --title "Night Train"`. Relay saves th
 
 With `share_history` enabled, Relay checks available accounts as soon as Codex reports a usage limit. Once it finds a destination, `checking accounts` gives way to `switching  2 ───────→ 3`. Both numbers are visible from the first frame. Relay checks profiles and prepares the history during the existing grace period. The animation adds no extra wait.
 
+**How Relay chooses a destination for the conversation**
+
+1. Among profiles with at least 25% of the five-hour quota and 5% of the weekly quota left, Relay chooses the earliest five-hour reset.
+2. If none qualify, Relay favors the largest remaining five-hour balance in the 6–24% range. Profiles with less than 5% of the weekly quota left are a fallback.
+3. Relay uses profiles with 5% or less of the five-hour quota left only as a last resort for short conversations. For a transcript of 15 parts or more, Relay waits for a reset or another profile to become available. Wide panes show `need >5% (5h)` while waiting.
+
+The same rules apply when `resume` automatically transfers a conversation because its owner is unavailable. Fresh launches, native resumes and explicitly selected profiles such as `codex 2 resume <ID>` keep their usual behavior. The part count measures the transcript the new chat will read and excludes command output.
+
 A fast `resume` in Kitty can show the switch in the title alone. When no profile is available, the queue stays visible during repeat checks.
 
 ```text

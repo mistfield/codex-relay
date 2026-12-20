@@ -16,13 +16,14 @@ use std::{
     collections::HashSet,
     fs,
     io::Read,
-    os::unix::fs::{FileExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
 
 const REQUEST: &str = "\n\n### Новая просьба пользователя\n\n";
 const FIRST_STEP: &str = "\n\nПеред продолжением прочитай ";
+const LONG_HISTORY_PARTS: usize = 15;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum Role {
@@ -51,6 +52,7 @@ struct Parent {
 }
 struct Document {
     path: PathBuf,
+    metadata: fs::Metadata,
     turns: Vec<Turn>,
     parent: Option<Parent>,
     skipped: usize,
@@ -164,6 +166,7 @@ fn saved_note(parent: &Parent, destination: &Path, cwd: &Path) -> Option<PathBuf
 
 fn parse(item: &Conversation, folder: &Path, end_byte_offset: Option<u64>) -> Result<Document> {
     let log = sessions::open_log(&item.path)?;
+    let metadata = log.get_ref().metadata()?;
     if let Some(end) = end_byte_offset {
         let mut last = [0];
         if log.get_ref().read_at(&mut last, end - 1)? != 1 || last[0] != b'\n' {
@@ -217,6 +220,7 @@ fn parse(item: &Conversation, folder: &Path, end_byte_offset: Option<u64>) -> Re
     let parent = parent_of(&meta, &mut turns)?;
     Ok(Document {
         path: item.path.clone(),
+        metadata,
         turns,
         parent,
         skipped,
@@ -224,7 +228,32 @@ fn parse(item: &Conversation, folder: &Path, end_byte_offset: Option<u64>) -> Re
     })
 }
 
-fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool) -> Result<usize> {
+// A quota check can need the actual number of parts before a destination
+// exists. Keep the draft private and temporary until the chat will use it.
+pub struct Snapshot<'a> {
+    item: &'a Conversation,
+    folder: tempfile::TempDir,
+    parts: usize,
+    inherited: Option<PathBuf>,
+    sources: Vec<(PathBuf, fs::Metadata)>,
+}
+
+pub fn prepare<'a>(
+    app: &App,
+    item: &'a Conversation,
+    has_new_request: bool,
+) -> Result<Snapshot<'a>> {
+    ensure!(
+        app.config.share_history,
+        "Cross-account history is off. Resume with the original account."
+    );
+    let dir = app.base.join(".relay-history");
+    runtime::private_dir(&dir)?;
+    let folder = tempfile::Builder::new()
+        .prefix("conversation-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(dir)?;
+    let mut inherited = None;
     let mut chain = vec![];
     let mut seen = HashSet::new();
     let catalog = app.catalog()?;
@@ -233,7 +262,7 @@ fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool
     let mut warning = String::new();
     loop {
         seen.insert(current.id.clone());
-        let mut doc = parse(&current, folder, end_byte_offset)?;
+        let mut doc = parse(&current, folder.path(), end_byte_offset)?;
         let link = doc.parent.take();
         chain.push(doc);
         let Some(link) = link else { break };
@@ -245,7 +274,8 @@ fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool
             .into_iter()
             .find(|r| r.cwd == item.cwd)
         else {
-            warning = if let Some(path) = saved_note(&link, folder, &item.cwd) {
+            inherited = saved_note(&link, folder.path(), &item.cwd);
+            warning = if let Some(path) = &inherited {
                 format!(
                     "Сначала прочитай предыдущую часть истории из сохранённого снимка {}. Если он разбит на части, прочитай их все.\n\n",
                     path.display()
@@ -267,10 +297,12 @@ fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool
         item.cwd.display()
     );
     let mut turns = vec![];
+    let mut sources = vec![];
     let mut skipped = 0;
     let mut unfinished = 0;
     for doc in chain.into_iter().rev() {
         header += &format!("- {}\n", doc.path.display());
+        sources.push((doc.path, doc.metadata));
         skipped += doc.skipped;
         unfinished += doc.unfinished;
         turns.extend(doc.turns);
@@ -295,56 +327,79 @@ fn snapshot(app: &App, item: &Conversation, folder: &Path, has_new_request: bool
         .rev()
         .find(|t| t.role != Role::Progress)
         .is_some_and(|t| t.role == Role::User);
-    render::save(folder, header, &turns, pending)
+    let parts = render::save(folder.path(), header, &turns, pending)?;
+    Ok(Snapshot {
+        item,
+        folder,
+        parts,
+        inherited,
+        sources,
+    })
 }
 
-pub fn prompt(
-    app: &App,
-    item: &Conversation,
-    request: &str,
-    has_images: bool,
-    interrupted: bool,
-    suggest_part: Option<usize>,
-) -> Result<String> {
-    ensure!(
-        app.config.share_history,
-        "Cross-account history is off. Resume with the original account."
-    );
-    let dir = app.base.join(".relay-history");
-    runtime::private_dir(&dir)?;
-    let folder = tempfile::Builder::new()
-        .prefix("conversation-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(dir)?;
-    let parts = snapshot(app, item, folder.path(), has_images || !request.is_empty())?;
-    let path = folder.path().join("conversation.md");
-    let mut message = format!(
-        "Продолжи сессию {} (диалог: {}, лог: {}){FIRST_STEP}",
-        item.id,
-        path.display(),
-        item.path.display()
-    );
-    if parts == 0 {
-        message += "файл диалога полностью.";
-    } else {
-        message += &format!(
-            "начало conversation.md с пояснениями, затем всю переписку по частям. В той же папке открой по одному все файлы от part-0001.md до part-{parts:04}.md без пропусков."
+impl Snapshot<'_> {
+    pub fn is_long(&self) -> bool {
+        // An archived parent can contribute a separate, validated transcript
+        // which the continuation prompt also asks the client to read.
+        self.parts >= LONG_HISTORY_PARTS
+            || self.inherited.as_ref().is_some_and(|note| {
+                let needed = LONG_HISTORY_PARTS - self.parts;
+                note.with_file_name(format!("part-{needed:04}.md"))
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            })
+    }
+
+    // A delayed final write to any linked log must reach the next chat.
+    pub fn unchanged(&self) -> bool {
+        self.sources.iter().all(|(path, old)| {
+            path.symlink_metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.dev() == old.dev()
+                    && m.ino() == old.ino()
+                    && m.len() == old.len()
+                    && m.mtime() == old.mtime()
+                    && m.mtime_nsec() == old.mtime_nsec()
+            })
+        })
+    }
+
+    pub fn prompt(self, request: &str, interrupted: bool, suggest_part: Option<usize>) -> String {
+        let Self {
+            item,
+            folder,
+            parts,
+            ..
+        } = self;
+        let path = folder.path().join("conversation.md");
+        let mut message = format!(
+            "Продолжи сессию {} (диалог: {}, лог: {}){FIRST_STEP}",
+            item.id,
+            path.display(),
+            item.path.display()
         );
+        if parts == 0 {
+            message += "файл диалога полностью.";
+        } else {
+            message += &format!(
+                "начало conversation.md с пояснениями, затем всю переписку по частям. В той же папке открой по одному все файлы от part-0001.md до part-{parts:04}.md без пропусков."
+            );
+        }
+        message += " Если вывод обрезан, дочитай пропущенное.";
+        if interrupted {
+            message += " Предыдущая сессия прервалась из-за лимита.";
+        }
+        if let Some(part) = suggest_part {
+            message += &format!(
+                " После чтения истории, если доступен инструмент Codex TUI set_thread_title, один раз назови только этот чат по сути работы. Выбери короткое английское название с именем проекта, ролика или задачи и добавь в конце « #{part}». Не используй ID или слова о продолжении сессии. Язык общения оставь прежним."
+            );
+        }
+        message += "\nВосстанови цель, ограничения и принятые решения. Учитывай последние уточнения пользователя в первую очередь. Сверь файлы, нужные вложения и состояние операций. Лог используй только для проверки недостающих фактов. Продолжи с незавершённого шага, не повторяй выполненное. Если задача уже решена, сообщи результат.";
+        if !request.is_empty() {
+            message += REQUEST;
+            message += request;
+        }
+        let _ = folder.keep();
+        message
     }
-    message += " Если вывод обрезан, дочитай пропущенное.";
-    if interrupted {
-        message += " Предыдущая сессия прервалась из-за лимита.";
-    }
-    if let Some(part) = suggest_part {
-        message += &format!(
-            " После чтения истории, если доступен инструмент Codex TUI set_thread_title, один раз назови только этот чат по сути работы. Выбери короткое английское название с именем проекта, ролика или задачи и добавь в конце « #{part}». Не используй ID или слова о продолжении сессии. Язык общения оставь прежним."
-        );
-    }
-    message += "\nВосстанови цель, ограничения и принятые решения. Учитывай последние уточнения пользователя в первую очередь. Сверь файлы, нужные вложения и состояние операций. Лог используй только для проверки недостающих фактов. Продолжи с незавершённого шага, не повторяй выполненное. Если задача уже решена, сообщи результат.";
-    if !request.is_empty() {
-        message += REQUEST;
-        message += request;
-    }
-    let _ = folder.keep();
-    Ok(message)
 }

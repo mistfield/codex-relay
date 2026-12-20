@@ -1,8 +1,11 @@
 //! Shared on-disk protocol for concurrent launchers. Keep existing windows visible on upgrade.
+mod ranking;
+pub use ranking::{LOW_SHORT, Preference};
+
 use crate::{
     App,
     probe::Row,
-    profiles::{Profile, natural},
+    profiles::Profile,
     runtime::{self, now},
 };
 use anyhow::{Context, Result, bail};
@@ -45,6 +48,8 @@ pub struct Entry {
     pub updated: f64,
     pub queued: f64,
     pub pinned: String,
+    pub preferred: String,
+    pub long_history: bool,
     pub reserved: String,
     pub power: bool,
     pub rollout: PathBuf,
@@ -76,6 +81,8 @@ fn read_entry(path: &Path) -> Option<Entry> {
         updated,
         queued: if queued > 0. { queued } else { updated },
         pinned: s("pinned_account"),
+        preferred: s("preferred_account"),
+        long_history: data["long_history"] == true,
         reserved: s("reserved_account"),
         power: data["power_active"] == true,
         rollout: s("rollout_path").into(),
@@ -256,41 +263,6 @@ pub fn occupancy(
     (busy, current)
 }
 
-pub fn ranked<'a>(rows: &'a [Row], omit: &HashSet<String>, ts: f64) -> Vec<&'a Row> {
-    let mut eligible: Vec<_> = rows
-        .iter()
-        .filter(|r| r.verified() && !omit.contains(r.name()))
-        .collect();
-    let rank = |r: &Row| {
-        let left = 100. - r.primary.unwrap_or_default().used_percent;
-        let week = 100. - r.secondary.unwrap_or_default().used_percent;
-        let reset = r.primary.and_then(|w| w.reset()).unwrap_or(f64::INFINITY);
-        let span = r
-            .primary
-            .and_then(|w| w.window_duration_mins)
-            .filter(|t| *t > 0.)
-            .unwrap_or(300.);
-        let ticking = left < 100. || reset - ts < (span - 2.) * 60.;
-        let detail = if ticking {
-            (0, reset, -week)
-        } else {
-            (
-                1,
-                -week,
-                r.secondary.and_then(|w| w.reset()).unwrap_or(f64::INFINITY),
-            )
-        };
-        (left < 3. || week < 2., detail)
-    };
-    eligible.sort_by(|a, b| {
-        rank(a)
-            .partial_cmp(&rank(b))
-            .unwrap()
-            .then_with(|| natural(a.name(), b.name()))
-    });
-    eligible
-}
-
 #[derive(Debug, Default)]
 pub struct Availability {
     pub busy: Busy,
@@ -304,29 +276,38 @@ pub fn available(
     occupancy: (Busy, String),
     waiting: &[&Entry],
     excluded: &HashSet<String>,
+    preference: Preference<'_>,
 ) -> Availability {
     let (busy, current) = occupancy;
-    let omit = busy.keys().chain(excluded.iter()).cloned().collect();
-    let mut ready: Vec<_> = ranked(rows, &omit, now())
-        .iter()
-        .map(|r| r.profile.name.clone())
-        .collect();
+    let mut omit: HashSet<_> = busy.keys().chain(excluded.iter()).cloned().collect();
+    let ts = now();
     let mut reserved = HashSet::new();
     let mut pending_reservations = 0;
     for entry in waiting {
-        if let Some(i) = ready
-            .iter()
-            .position(|name| entry.pinned.is_empty() || *name == entry.pinned)
-        {
-            reserved.insert(ready.remove(i));
+        // Each earlier window gets the account it could actually use. A
+        // waiting long transfer must not take the last 4% from a short chat.
+        let earlier = Preference {
+            pin: &entry.pinned,
+            preferred: &entry.preferred,
+            transfer: !entry.requested.is_empty(),
+            long_history: entry.long_history,
+        };
+        if let Some(row) = earlier.ranked(rows, &omit, ts).first() {
+            omit.insert(row.name().to_owned());
+            reserved.insert(row.name().to_owned());
         } else if !entry.reserved.is_empty() {
+            // A forecast reserves a future reset, not the unused balance.
             reserved.insert(entry.reserved.clone());
         } else if entry.pinned.is_empty() {
             // A newly queued window may still be checking its first forecast.
             pending_reservations += 1;
         }
     }
-    ready.retain(|name| !reserved.contains(name));
+    let ready = preference
+        .ranked(rows, &omit, ts)
+        .into_iter()
+        .map(|r| r.name().to_owned())
+        .collect();
     Availability {
         busy,
         current,
@@ -365,6 +346,7 @@ mod tests {
             Default::default(),
             &ahead(&waiting, 3.),
             &HashSet::new(),
+            Preference::default(),
         );
         assert_eq!(a.ready, ["2"]);
         assert!(a.reserved.contains("1") && a.reserved.contains("3"));
@@ -379,7 +361,14 @@ mod tests {
         ];
         rows[2].primary.as_mut().unwrap().resets_at = Some(123.);
         assert_eq!(
-            available(&rows, Default::default(), &[], &HashSet::new()).ready,
+            available(
+                &rows,
+                Default::default(),
+                &[],
+                &HashSet::new(),
+                Preference::default()
+            )
+            .ready,
             ["2", "8", "3"]
         );
         let mut busy = Busy::new();
@@ -389,7 +378,8 @@ mod tests {
                 &rows,
                 (busy, String::new()),
                 &[],
-                &HashSet::from(["2".into()])
+                &HashSet::from(["2".into()]),
+                Preference::default(),
             )
             .ready,
             ["3"]

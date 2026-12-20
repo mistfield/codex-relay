@@ -143,10 +143,10 @@ impl Account {
         let busy = live.busy.get(name);
         let (status, tint) = if busy.is_some() {
             ("BUSY", YELLOW)
-        } else if live.reserved.contains(name) {
-            ("RESERVED", CYAN)
         } else if live.ready.iter().any(|r| r == name) {
             ("READY", GREEN)
+        } else if live.reserved.contains(name) {
+            ("RESERVED", CYAN)
         } else {
             match row.status {
                 State::Checking => ("CHECKING", DIM),
@@ -560,6 +560,7 @@ fn live(app: &App, rows: &[Row], external: &activity::Busy) -> Availability {
         occupancy,
         &activity::ahead(&entries, f64::INFINITY),
         &HashSet::new(),
+        activity::Preference::default(),
     )
 }
 

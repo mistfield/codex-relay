@@ -1,6 +1,83 @@
 use super::*;
 
 #[test]
+fn automatic_handoff_prefers_quota_over_a_slightly_earlier_reset() {
+    let l = Lab::new();
+    l.shared();
+    let reset = chrono::Local::now().timestamp() + 9000;
+    l.remaining(2, 4, 22, reset);
+    l.remaining(3, 98, 37, reset + 18);
+    let original = "x".repeat(228_005);
+    l.emit(1, SID1, &[meta(SID1, &l.web), user(&original), denial()]);
+    l.run(&["1", "web"], 0);
+    assert_eq!(l.activity("launches"), ["1", "3"]);
+    let prompt = l.argv("3").pop().unwrap();
+    assert!(prompt.contains("part-0020.md") && prompt.contains(SID1));
+    let notes = l.notes();
+    assert_eq!(notes.len(), 1);
+    let folder = notes[0].parent().unwrap();
+    let transcript: String = (1..=20)
+        .map(|i| read(folder.join(format!("part-{i:04}.md"))))
+        .collect();
+    assert_eq!(transcript.matches(&original).count(), 1);
+}
+
+#[test]
+fn automatic_resume_uses_the_largest_fallback_and_respects_weekly_capacity() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "First", &l.web);
+    l.put("probe-1", "five");
+    let reset = chrono::Local::now().timestamp() + 8000;
+    l.remaining(2, 7, 85, reset);
+    l.remaining(3, 24, 5, reset + 10);
+    l.run(&["resume", SID1, "one"], 0);
+    assert!(l.argv("3").last().unwrap().ends_with("one"));
+    l.remaining(3, 95, 4, reset - 10);
+    l.run(&["resume", SID1, "two"], 0);
+    assert!(l.argv("2").last().unwrap().ends_with("two"));
+    l.remaining(2, 25, 5, reset);
+    l.remaining(3, 99, 10, reset + 20);
+    l.run(&["resume", SID1, "three"], 0);
+    assert!(l.argv("2").last().unwrap().ends_with("three"));
+    assert_eq!(l.activity("launches"), ["3", "2", "2"]);
+}
+
+#[test]
+fn only_automatic_transfers_wait_for_more_than_five_percent() {
+    let l = Lab::new();
+    l.shared();
+    let path = l.log(1, SID1, "Long chat", &l.web);
+    let history = |parts: usize| {
+        fs::write(
+            &path,
+            records(&[meta(SID1, &l.web), user(&"x".repeat(parts * 12_000 - 100))]),
+        )
+        .unwrap();
+    };
+    history(15);
+    l.status(["five", "ok", "weekly"]);
+    l.remaining(2, 5, 35, 0);
+    assert!(l.run(&["resume", SID1], 1).contains("codex acc ls"));
+    assert!(l.notes().is_empty() && l.activity("launches").is_empty());
+    l.run(&["2", "resume", SID1], 0);
+    assert!(l.argv("2").last().unwrap().contains("part-0015.md"));
+    l.remaining(1, 1, 10, 0);
+    l.run(&["resume", SID1], 0);
+    assert_eq!(&l.argv("1")[1..], ["resume", SID1]);
+    l.put("probe-1", "five");
+    history(14);
+    l.run(&["resume", SID1], 0);
+    assert!(l.argv("2").last().unwrap().contains("part-0014.md"));
+    history(15);
+    l.remaining(2, 6, 35, 0);
+    l.run(&["resume", SID1], 0);
+    assert_eq!(l.activity("launches"), ["2", "1", "2", "2"]);
+    assert_eq!(l.notes().len(), 3);
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
 fn native_resume_uses_owner_by_title_or_id() {
     let l = Lab::new();
     l.shared();

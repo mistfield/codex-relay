@@ -2,7 +2,7 @@
 //! a single reservation. Network latency never locks out another window.
 use crate::{
     App,
-    activity::{self, Busy, Entry, Lease},
+    activity::{self, Busy, Entry, Lease, Preference},
     probe::{self, Inventory, Row, State},
     profiles::{Profile, natural},
     runtime::{self, now},
@@ -43,7 +43,7 @@ fn inspect(
     app: &App,
     catalog: &[Profile],
     inventory: &Inventory,
-    request: &Request,
+    request: Preference<'_>,
     mut omit: HashSet<String>,
     earlier: bool,
 ) -> Vec<Row> {
@@ -65,9 +65,14 @@ fn inspect(
             Some(request.pin.to_owned())
         } else if !request.preferred.is_empty() {
             Some(request.preferred.to_owned())
+        } else if request.transfer {
+            // Recheck every candidate after a limit. A cached winner may
+            // still be usable but no longer have room for the handoff.
+            None
         } else {
             probe::hints(app, catalog, inventory).and_then(|hints| {
-                activity::ranked(&hints, &omit, now())
+                request
+                    .ranked(&hints, &omit, now())
                     .first()
                     .map(|r| r.name().to_owned())
             })
@@ -90,7 +95,10 @@ fn inspect(
         }
         rows = collected;
     }
-    if !rows.iter().any(Row::verified) {
+    if !rows
+        .iter()
+        .any(|r| r.verified() && !request.low_transfer(r))
+    {
         let retry: Vec<_> = rows
             .iter()
             .enumerate()
@@ -105,9 +113,14 @@ fn inspect(
     rows
 }
 
-fn consent(hud: &mut Status, pin: &str) -> Result<bool> {
+fn consent(hud: &mut Status, pin: &str, low_balance: bool) -> Result<bool> {
     hud.close();
-    let message = if pin.is_empty() {
+    let message = if low_balance {
+        format!(
+            "Long history. Auto-switch needs >{}% left (5h).",
+            activity::LOW_SHORT
+        )
+    } else if pin.is_empty() {
         "No accounts available.".to_owned()
     } else {
         format!("Account {pin} unavailable.")
@@ -137,7 +150,7 @@ fn consent(hud: &mut Status, pin: &str) -> Result<bool> {
     result
 }
 
-fn fingerprint(entries: &[Entry]) -> Vec<(i32, String, u64)> {
+fn fingerprint(entries: &[Entry]) -> Vec<(i32, String, u64, bool)> {
     let mut state: Vec<_> = entries
         .iter()
         .map(|e| {
@@ -149,6 +162,7 @@ fn fingerprint(entries: &[Entry]) -> Vec<(i32, String, u64)> {
                 } else {
                     0
                 },
+                e.long_history,
             )
         })
         .collect();
@@ -158,7 +172,8 @@ fn fingerprint(entries: &[Entry]) -> Vec<(i32, String, u64)> {
 struct Wait {
     delay: Duration,
     next_reset: Option<(f64, String)>,
-    local: Vec<(i32, String, u64)>,
+    low_balance: bool,
+    local: Vec<(i32, String, u64, bool)>,
     external: Busy,
 }
 fn wait(
@@ -173,7 +188,7 @@ fn wait(
     let mut external_check = local_check + Duration::from_secs(2);
     while Instant::now() < deadline {
         runtime::check()?;
-        hud.queued(state.next_reset.as_ref());
+        hud.queued(state.next_reset.as_ref(), state.low_balance);
         if Instant::now() >= local_check {
             if fingerprint(&activity::entries(&app.locks, false)) != state.local
                 || inventory.changed(app)
@@ -196,14 +211,22 @@ fn wait(
     Ok(())
 }
 
-fn next_reset(rows: &[Row], busy: &Busy, req: &Request, ts: f64) -> Vec<(f64, String)> {
+fn next_reset(
+    rows: &[Row],
+    busy: &Busy,
+    preference: Preference<'_>,
+    exhausted: &HashMap<String, f64>,
+    ts: f64,
+) -> Vec<(f64, String)> {
     let mut resets = vec![];
     for row in rows {
-        if (!req.pin.is_empty() && row.name() != req.pin) || busy.contains_key(row.name()) {
+        if (!preference.pin.is_empty() && row.name() != preference.pin)
+            || busy.contains_key(row.name())
+        {
             continue;
         }
-        let until = req.exhausted.get(row.name()).copied().unwrap_or(0.);
-        if let Some(at) = row.reset(until, ts) {
+        let until = exhausted.get(row.name()).copied().unwrap_or(0.);
+        if let Some(at) = row.reset(until, ts, preference.deferred(row)) {
             resets.push((at, row.name().to_owned()));
         }
     }
@@ -211,11 +234,24 @@ fn next_reset(rows: &[Row], busy: &Busy, req: &Request, ts: f64) -> Vec<(f64, St
     resets
 }
 
-pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Result<Option<Row>> {
+pub fn choose(
+    app: &App,
+    lease: &Lease,
+    hud: &mut Status,
+    req: Request,
+    history_is_long: impl FnOnce() -> Result<bool> + Send,
+) -> Result<Option<Row>> {
+    let mut preference = Preference {
+        pin: req.pin,
+        preferred: req.preferred,
+        transfer: req.source.is_some(),
+        long_history: false,
+    };
+    let mut check_history = Some(history_is_long);
     let mut approved = req.continuing;
     let mut queued = now();
     let mut retries = 0;
-    loop {
+    'probe: loop {
         runtime::check()?;
         let catalog = app.catalog()?;
         let inventory = Inventory::get(app, &catalog);
@@ -229,7 +265,7 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             .filter(|(_, end)| **end > ts)
             .map(|(k, _)| k.clone())
             .collect();
-        let (rows, external) = hud.during(|| {
+        let (rows, mut external) = hud.during(|| {
             let before = activity::entries(&app.locks, false);
             check_open(&req, &before)?;
             let mut omit = excluded.clone();
@@ -237,12 +273,12 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             let (busy, _) = activity::occupancy(app, &catalog, &before, &live);
             omit.extend(busy.into_keys());
             let earlier = !activity::ahead(&before, queued).is_empty();
-            let rows = inspect(app, &catalog, &inventory, &req, omit, earlier);
+            let rows = inspect(app, &catalog, &inventory, preference, omit, earlier);
             runtime::check()?;
             let external = activity::outside(app, &catalog, false)?;
             Ok((rows, external))
         })?;
-        let state = {
+        let state = loop {
             let _guard = runtime::mutex(&app.locks, ".select.lock")?;
             runtime::check()?;
             if inventory.changed(app) {
@@ -251,21 +287,33 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
                     retries <= 5,
                     "Profiles changed during the check. Please try again."
                 );
-                continue;
+                continue 'probe;
             }
             let entries = activity::entries(&app.locks, true);
             check_open(&req, &entries)?;
             let ahead = activity::ahead(&entries, queued);
             let occupancy = activity::occupancy(app, &catalog, &entries, &external);
-            let live = activity::available(&rows, occupancy, &ahead, &excluded);
+            let live = activity::available(&rows, occupancy, &ahead, &excluded, preference);
             let eligible = |name: &str| req.pin.is_empty() || name == req.pin;
-            if let Some(name) = live
-                .ready
-                .iter()
-                .filter(|name| eligible(name))
-                .min_by_key(|name| name.as_str() != req.preferred)
-            {
+            if let Some(name) = live.ready.first() {
                 let chosen = rows.iter().find(|r| r.name() == name).unwrap();
+                if preference.low_transfer(chosen)
+                    && let Some(check) = check_history.take()
+                {
+                    // Measure the visible history once outside the mutex.
+                    // Recheck open windows and the queue without probing
+                    // every profile twice unless a reset came due.
+                    drop(_guard);
+                    (preference.long_history, external) =
+                        hud.during(|| Ok((check()?, activity::outside(app, &catalog, false)?)))?;
+                    if next_reset(&rows, &live.busy, preference, req.exhausted, ts)
+                        .first()
+                        .is_some_and(|(at, _)| *at <= now())
+                    {
+                        continue 'probe;
+                    }
+                    continue;
+                }
                 ensure!(
                     chosen.profile.exists(),
                     "Profile {name} is no longer available."
@@ -284,21 +332,25 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
                 })
             {
                 retries += 1;
-                continue;
+                continue 'probe;
             }
-            let possible = rows.iter().any(|r| {
-                eligible(r.name())
-                    && (live.busy.contains_key(r.name())
-                        || live.reserved.contains(r.name())
-                        || r.status.limited()
-                        || excluded.contains(r.name()))
+            let low_balance = rows.iter().any(|r| {
+                r.verified() && preference.deferred(r) && !live.busy.contains_key(r.name())
             });
+            let possible = low_balance
+                || rows.iter().any(|r| {
+                    eligible(r.name())
+                        && (live.busy.contains_key(r.name())
+                            || live.reserved.contains(r.name())
+                            || r.status.limited()
+                            || excluded.contains(r.name()))
+                });
             ensure!(
                 possible,
                 "No verified usage data for an available account. Run codex acc ls."
             );
             let ts = now();
-            let upcoming = next_reset(&rows, &live.busy, &req, ts);
+            let upcoming = next_reset(&rows, &live.busy, preference, req.exhausted, ts);
             // Retry at the earliest change, including a local cooldown. Show
             // only a confirmed reset that belongs to this window's place in line.
             let reservation = upcoming
@@ -312,6 +364,7 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             if approved {
                 lease.publish(
                     json!({"account":"","cwd":req.cwd,"queued_at":queued,"pinned_account":req.pin,
+                    "preferred_account":req.preferred,"long_history":preference.long_history,
                     "requested_session_id":req.source,"power_active":req.continuing,
                     "reserved_account":reservation.map(|p|&p.1)}),
                 )?;
@@ -319,15 +372,16 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             let delay = upcoming
                 .first()
                 .map_or(30, |(at, _)| ((at - ts).ceil() as u64).max(1));
-            Wait {
+            break Wait {
                 delay: Duration::from_secs(delay.min(activity::poll_secs())),
                 next_reset: reservation.cloned(),
+                low_balance,
                 local: fingerprint(&entries),
                 external,
-            }
+            };
         };
         if !approved {
-            if !consent(hud, req.pin)? {
+            if !consent(hud, req.pin, state.low_balance)? {
                 return Ok(None);
             }
             approved = true;
@@ -337,6 +391,7 @@ pub fn choose(app: &App, lease: &Lease, hud: &mut Status, req: Request) -> Resul
             let _guard = runtime::mutex(&app.locks, ".select.lock")?;
             check_open(&req, &activity::entries(&app.locks, true))?;
             lease.publish(json!({"account":"","cwd":req.cwd,"queued_at":queued,
+                "preferred_account":req.preferred,"long_history":preference.long_history,
                 "pinned_account":req.pin,"requested_session_id":req.source,"power_active":false}))?;
             hud.checking();
             continue;

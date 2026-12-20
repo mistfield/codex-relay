@@ -419,6 +419,48 @@ fn invalid_fork_boundaries_cannot_import_the_whole_parent() {
 }
 
 #[test]
+fn a_saved_parent_counts_towards_the_history_budget_but_tool_payloads_do_not() {
+    let l = Lab::new();
+    l.shared();
+    let parent = l.log(1, SID1, "Initial", &l.web);
+    fs::write(
+        &parent,
+        records(&[meta(SID1, &l.web), user(&"x".repeat(180_000))]),
+    )
+    .unwrap();
+    l.run(&["2", "resume", SID1], 0);
+    let prompt = l.argv("2").pop().unwrap();
+    assert!(prompt.contains("part-0016.md"));
+    fs::remove_file(parent).unwrap();
+    let child = l.rollout(2, SID2);
+    fs::write(
+        &child,
+        records(&[meta(SID2, &l.web), user(&prompt), user("Correction")]),
+    )
+    .unwrap();
+    l.status(["five", "five", "ok"]);
+    l.remaining(3, 4, 22, 0);
+    let out = l.run(&["resume", SID2], 1);
+    assert!(out.contains("Auto-switch needs >5%"));
+    assert_eq!(l.notes().len(), 1);
+
+    let output = json!({"type":"response_item","payload":{"type":"function_call_output","output":"q".repeat(250_000)}});
+    fs::write(
+        child,
+        records(&[meta(SID2, &l.web), user("Short question"), output]),
+    )
+    .unwrap();
+    l.run(&["resume", SID2], 0);
+    assert!(
+        l.argv("3")
+            .last()
+            .unwrap()
+            .contains("файл диалога полностью")
+    );
+    assert_eq!(l.activity("launches"), ["2", "3"]);
+}
+
+#[test]
 fn missing_parent_uses_only_a_matching_private_snapshot() {
     for variant in [
         "matching",

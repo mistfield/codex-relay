@@ -105,7 +105,7 @@ impl Row {
                 .flatten()
                 .all(|w| w.valid() && w.used_percent < 100.)
     }
-    pub fn reset(&self, local: f64, ts: f64) -> Option<f64> {
+    pub fn reset(&self, local: f64, ts: f64, wait_for_primary: bool) -> Option<f64> {
         let mut at = if local > ts { Some(local) } else { None };
         if !self.status.limited() && self.status != State::Ok {
             return at;
@@ -114,7 +114,10 @@ impl Row {
             (self.primary, State::HourLimit),
             (self.secondary, State::WeekLimit),
         ] {
-            if self.status == state || window.is_some_and(|w| w.used_percent >= 100.) {
+            if self.status == state
+                || window.is_some_and(|w| w.used_percent >= 100.)
+                || (wait_for_primary && state == State::HourLimit)
+            {
                 let when = window?.reset().filter(|n| *n > ts)?;
                 at = Some(at.unwrap_or(0.).max(when));
             }
@@ -519,12 +522,27 @@ mod tests {
         assert!(!decode(profile, &account, &limits).verified());
     }
     #[test]
+    fn a_deferred_balance_uses_the_confirmed_reset_and_observes_the_weekly_limit() {
+        let mut row = sample("2", 96., 35.);
+        assert_eq!(row.reset(0., 10., true), None);
+        row.primary.as_mut().unwrap().resets_at = Some(150.);
+        assert_eq!(row.reset(0., 10., false), None);
+        assert_eq!(row.reset(0., 10., true), Some(150.));
+        assert_eq!(row.reset(0., 150., true), None);
+        row.status = State::WeekLimit;
+        row.secondary.as_mut().unwrap().used_percent = 100.;
+        row.secondary.as_mut().unwrap().resets_at = Some(100.);
+        assert_eq!(row.reset(0., 10., true), Some(150.));
+        row.secondary.as_mut().unwrap().resets_at = Some(200.);
+        assert_eq!(row.reset(0., 10., true), Some(200.));
+    }
+    #[test]
     fn both_windows_must_clear() {
         let mut r = sample("2", 100., 100.);
         r.primary.as_mut().unwrap().resets_at = Some(150.);
-        assert_eq!(r.reset(0., 10.), None);
+        assert_eq!(r.reset(0., 10., false), None);
         r.secondary.as_mut().unwrap().resets_at = Some(300.);
-        assert_eq!(r.reset(0., 10.), Some(300.));
-        assert_eq!(r.reset(400., 10.), Some(400.));
+        assert_eq!(r.reset(0., 10., false), Some(300.));
+        assert_eq!(r.reset(400., 10., false), Some(400.));
     }
 }

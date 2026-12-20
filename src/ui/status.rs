@@ -2,7 +2,10 @@
 mod light;
 
 use super::{ENTER, EXIT, clean, clip, color, err, interactive, size, title};
-use crate::runtime::{self, home, pause};
+use crate::{
+    activity::LOW_SHORT,
+    runtime::{self, home, pause},
+};
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use std::{
@@ -24,15 +27,26 @@ enum Action {
     #[default]
     Hidden,
     Checking,
-    Queued(Option<(i64, String)>),
+    Queued {
+        next: Option<(i64, String)>,
+        low_balance: bool,
+    },
     Switching {
         from: String,
         to: String,
     },
 }
 
-fn queue_label(next: Option<&(i64, String)>, now: DateTime<Local>, width: usize) -> String {
+fn queue_label(
+    next: Option<&(i64, String)>,
+    now: DateTime<Local>,
+    width: usize,
+    low_balance: bool,
+) -> String {
     let Some((at, account)) = next else {
+        if low_balance {
+            return format!("in queue · waiting for >{LOW_SHORT}% left (5h)");
+        }
         return "in queue · waiting for a free account".into();
     };
     let Some(reset) = DateTime::from_timestamp(*at, 0).map(|t| t.with_timezone(&Local)) else {
@@ -56,6 +70,12 @@ fn queue_label(next: Option<&(i64, String)>, now: DateTime<Local>, width: usize)
     });
     let full = format!("in queue · next reset {time} · {timer}");
     let named = format!("{full} · account {account}");
+    if low_balance {
+        let reason = format!("{named} · need >{LOW_SHORT}% (5h)");
+        if reason.width() <= width {
+            return reason;
+        }
+    }
     if named.width() <= width {
         named
     } else if full.width() <= width {
@@ -111,7 +131,7 @@ impl Frame {
         };
         if awake && (self.height > 1 || matches!(action, Action::Hidden)) {
             let moon = if self.icons {
-                if matches!(action, Action::Checking | Action::Queued(_)) {
+                if matches!(action, Action::Checking | Action::Queued { .. }) {
                     char::from_u32(0xe900 + self.tick / 2 % 12).unwrap()
                 } else {
                     '\u{e90c}'
@@ -145,8 +165,8 @@ impl Frame {
             } else {
                 ['◷', '◶', '◵', '◴'][self.tick as usize % 4]
             };
-            if let Action::Queued(next) = action {
-                let label = queue_label(next.as_ref(), Local::now(), available);
+            if let Action::Queued { next, low_balance } = action {
+                let label = queue_label(next.as_ref(), Local::now(), available, *low_balance);
                 line(clock, &label, "in queue", 33);
             } else if self.light && with_icon && "checking accounts".width() <= available {
                 rows.push(light::checking(clock, self.ms));
@@ -226,10 +246,11 @@ impl Status {
     pub fn checking(&mut self) {
         self.show(Action::Checking)
     }
-    pub fn queued(&mut self, reset: Option<&(f64, String)>) {
-        self.show(Action::Queued(
-            reset.map(|(at, name)| (*at as i64, clean(name))),
-        ))
+    pub fn queued(&mut self, reset: Option<&(f64, String)>, low_balance: bool) {
+        self.show(Action::Queued {
+            next: reset.map(|(at, name)| (*at as i64, clean(name))),
+            low_balance,
+        })
     }
     pub fn switching(&mut self, from: &str, to: &str) {
         let action = Action::Switching {
@@ -256,7 +277,7 @@ impl Status {
     }
 
     fn cadence(&self) -> Duration {
-        if self.light && !matches!(self.action, Action::Queued(_)) {
+        if self.light && !matches!(self.action, Action::Queued { .. }) {
             MOTION
         } else {
             TICK
@@ -458,7 +479,13 @@ pub fn demo(queue: bool) -> Result<i32> {
         };
         let mut lines = f.rows(&Action::Checking, true);
         if queue {
-            lines.extend(f.rows(&Action::Queued(None), false));
+            lines.extend(f.rows(
+                &Action::Queued {
+                    next: None,
+                    low_balance: false,
+                },
+                false,
+            ));
         }
         lines.extend(f.rows(&sample_switch(), false));
         writeln!(io::stdout(), "{}", lines.join("\n"))?;
@@ -484,7 +511,10 @@ fn play_demo(mut hud: Status, queue: bool) -> Result<i32> {
     hud.checking();
     hud.hold_until(Instant::now() + Duration::from_millis(1350))?;
     if queue {
-        hud.queued(Some(&((Local::now().timestamp() + 2) as f64, "3".into())));
+        hud.queued(
+            Some(&((Local::now().timestamp() + 2) as f64, "3".into())),
+            false,
+        );
         hud.hold_until(Instant::now() + Duration::from_millis(1800))?;
     }
     hud.show(sample_switch());
@@ -505,17 +535,20 @@ mod tests {
         let now = Local::now();
         let later = now + chrono::Duration::seconds(90_061);
         let next = (later.timestamp(), "work".to_owned());
-        let wide = queue_label(Some(&next), now, 80);
+        let wide = queue_label(Some(&next), now, 80, false);
         assert!(wide.contains(&later.format("%d %b %H:%M:%S").to_string()));
         assert!(wide.contains("25:01:01 · account work"));
-        assert_eq!(queue_label(Some(&next), now, 24), "in queue · 25:01:01");
+        assert_eq!(
+            queue_label(Some(&next), now, 24, true),
+            "in queue · 25:01:01"
+        );
         let final_minute = later - chrono::Duration::seconds(23);
         assert_eq!(
-            queue_label(Some(&next), final_minute, 18),
+            queue_label(Some(&next), final_minute, 18, false),
             "in queue · 00:23"
         );
         assert_eq!(
-            queue_label(Some(&next), later + chrono::Duration::seconds(1), 18),
+            queue_label(Some(&next), later + chrono::Duration::seconds(1), 18, false),
             "in queue · 00:00"
         );
     }
@@ -535,8 +568,18 @@ mod tests {
                 for action in [
                     Action::Hidden,
                     Action::Checking,
-                    Action::Queued(None),
-                    Action::Queued(Some((Local::now().timestamp() + 450, "2".into()))),
+                    Action::Queued {
+                        next: None,
+                        low_balance: false,
+                    },
+                    Action::Queued {
+                        next: None,
+                        low_balance: true,
+                    },
+                    Action::Queued {
+                        next: Some((Local::now().timestamp() + 450, "2".into())),
+                        low_balance: true,
+                    },
                     Action::Switching {
                         from: "1".into(),
                         to: "long-profile-name".into(),

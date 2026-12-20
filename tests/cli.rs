@@ -177,6 +177,12 @@ exit "${OPEN_EXIT:-0}"
             self.put(&format!("probe-{}", i + 1), v);
         }
     }
+    fn remaining(&self, id: usize, short: u8, week: u8, reset: i64) {
+        self.put(
+            &format!("probe-{id}"),
+            format!("usage:{}:{}:{reset}", 100 - short, 100 - week),
+        );
+    }
     fn lock(&self, id: &str, extra: Value) -> PathBuf {
         let mut data = json!({"pid":std::process::id(),"account":id,"cwd":self.web});
         data.as_object_mut()

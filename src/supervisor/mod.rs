@@ -199,7 +199,19 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             exhausted: &exhausted,
             continuing: started,
         };
-        let Some(chosen) = selection::choose(app, &lease, &mut hud, request)? else {
+        let prepare = || {
+            cli.check_transfer()?;
+            let item = source.as_ref().context("Missing source conversation")?;
+            history::prepare(app, item, !pending.is_empty() || !images.is_empty())
+        };
+        let mut draft = None;
+        let Some(chosen) = selection::choose(app, &lease, &mut hud, request, || {
+            let snapshot = prepare()?;
+            let long = snapshot.is_long();
+            draft = Some(snapshot);
+            Ok(long)
+        })?
+        else {
             return Ok(1);
         };
         let profile = &chosen.profile;
@@ -209,19 +221,15 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         let from = previous.as_deref().unwrap_or(preferred);
         let native = !started && source.is_some() && preferred == name;
         let plan = || naming::Plan::choose(app, cli, source.as_ref(), native);
-        let (argv, naming) = if let Some(item) = source.as_ref().filter(|_| !native) {
-            cli.check_transfer()?;
+        let (argv, naming) = if source.is_some() && !native {
             hud.switching(from, name);
             let (prompt, naming) = hud.during(|| {
+                let snapshot = match draft.filter(history::Snapshot::unchanged) {
+                    Some(snapshot) => snapshot,
+                    None => prepare()?,
+                };
                 let naming = plan();
-                let prompt = history::prompt(
-                    app,
-                    item,
-                    pending,
-                    !images.is_empty(),
-                    started,
-                    naming.suggestion(),
-                )?;
+                let prompt = snapshot.prompt(pending, started, naming.suggestion());
                 Ok((prompt, naming))
             })?;
             if !io::stderr().is_terminal() {
@@ -237,6 +245,8 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             flags.push(prompt);
             (flags, naming)
         } else {
+            // The owner may have become available while the handoff waited.
+            drop(draft);
             let argv = match &source {
                 Some(item) => cli.native_resume(&item.id),
                 None => cli.argv.clone(),
