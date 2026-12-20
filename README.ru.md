@@ -6,8 +6,8 @@
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/status.png">
-  <img src="docs/status.gif" alt="При проверке профилей переворачиваются песочные часы. Стрелка показывает переход с профиля 2 на 3, затем заголовок меняется на codex · 3 · web.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/rio/status.png">
+  <img src="docs/rio/status.gif" alt="При проверке профилей переворачиваются песочные часы. Стрелка показывает переход с профиля 2 на 3, затем заголовок меняется на codex · 3 · web.">
 </picture>
 </p>
 
@@ -36,8 +36,8 @@ codex --demo
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/start.png">
-  <img src="docs/start.gif" alt="Вместо песочных часов появляются две звезды. Во второй строке видно, что выбран аккаунт 12.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/rio/start.png">
+  <img src="docs/rio/start.gif" alt="Вместо песочных часов появляются две звезды. Во второй строке видно, что выбран аккаунт 12.">
 </picture>
 </p>
 
@@ -45,8 +45,8 @@ codex --demo
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/queue.png">
-  <img src="docs/queue.gif" alt="Песочные часы переворачиваются во время обратного отсчёта. Затем Relay переключается с аккаунта 2 на аккаунт 3.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/rio/queue.png">
+  <img src="docs/rio/queue.gif" alt="Песочные часы переворачиваются во время обратного отсчёта. Затем Relay переключается с аккаунта 2 на аккаунт 3.">
 </picture>
 </p>
 

@@ -6,8 +6,8 @@
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/status.png">
-  <img src="docs/status.gif" alt="An apricot hourglass turns as Relay checks profiles. An arrow shows the switch from 2 to 3, then the title changes to codex · 3 · web.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/rio/status.png">
+  <img src="docs/rio/status.gif" alt="An apricot hourglass turns as Relay checks profiles. An arrow shows the switch from 2 to 3, then the title changes to codex · 3 · web.">
 </picture>
 </p>
 
@@ -36,8 +36,8 @@ All three demos run offline with sample profiles and leave your accounts and sle
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/start.png">
-  <img src="docs/start.gif" alt="The hourglass gives way to two stars as Relay selects account 12.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/rio/start.png">
+  <img src="docs/rio/start.gif" alt="The hourglass gives way to two stars as Relay selects account 12.">
 </picture>
 </p>
 
@@ -45,8 +45,8 @@ All three demos run offline with sample profiles and leave your accounts and sle
 
 <p>
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/queue.png">
-  <img src="docs/queue.gif" alt="An hourglass turns over beside the countdown, then Relay switches from profile 2 to profile 3.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/rio/queue.png">
+  <img src="docs/rio/queue.gif" alt="An hourglass turns over beside the countdown, then Relay switches from profile 2 to profile 3.">
 </picture>
 </p>
 
