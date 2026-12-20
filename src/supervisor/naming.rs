@@ -96,6 +96,11 @@ impl Plan {
             ])
             && !has_instructions(profile, cwd)
         {
+            // Codex cannot share the server with a per-chat instruction override.
+            // Select embedded mode up front so startup doesn't warn about fallback.
+            if !cli.keys.contains("--no-daemon") {
+                argv.insert(0, "--no-daemon".into());
+            }
             argv.splice(
                 ..0,
                 [

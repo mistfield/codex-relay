@@ -26,10 +26,16 @@ fn check_rename(l: &Lab, account: usize, id: &str, title: &str) {
 }
 
 #[test]
-fn a_new_chat_gets_a_static_hint_without_changing_the_user_message() {
+fn a_new_chat_selects_embedded_mode_only_for_the_title_hint() {
     let l = Lab::new();
+    l.run(&["web", "Собери ролик"], 0);
+    assert_eq!(&l.argv("1")[1..], ["Собери ролик"]);
     enable(&l);
-    for args in [&["web"][..], &["web", "Собери ролик"]] {
+    for args in [
+        &["web"][..],
+        &["web", "Собери ролик"],
+        &["web", "--", "--no-daemon"],
+    ] {
         l.run(args, 0);
         let argv = l.argv("1");
         assert_eq!(argv[1], "-c");
@@ -39,9 +45,22 @@ fn a_new_chat_gets_a_static_hint_without_changing_the_user_message() {
                 && argv[2].contains("English")
                 && argv[2].contains("#1")
         );
-        assert_eq!(argv[3..], args[1..]);
+        assert_eq!(argv[3], "--no-daemon");
+        assert_eq!(argv[4..], args[1..]);
     }
     assert!(l.activity("names-1").is_empty());
+}
+
+#[test]
+fn title_hint_respects_an_explicit_no_daemon_flag() {
+    let l = Lab::new();
+    enable(&l);
+    let args = ["--no-alt-screen", "--no-daemon", "Hello"];
+    l.run(&args, 0);
+    let argv = l.argv("1");
+    assert_eq!(argv[1], "-c");
+    assert!(argv[2].starts_with("developer_instructions="));
+    assert_eq!(argv[3..], args);
 }
 
 #[test]
