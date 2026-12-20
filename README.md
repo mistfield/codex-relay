@@ -1,12 +1,19 @@
 # Codex Relay
 
-[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Configuration](#configuration)
+[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Limits](#read-the-limits-view) · [Configuration](#configuration)
 
-**Codex Relay** is a Rust launcher for [Codex CLI](https://github.com/openai/codex) on macOS. Open a project with `codex web`. Come back with `codex web resume` to find a conversation by name and see every part across your local profiles.
+**Codex Relay** is a macOS launcher for [Codex CLI](https://github.com/openai/codex) written in Rust. Run `codex` to start on an available profile, `codex acc ls` to see usage limits and `codex resume` to find a conversation across profiles.
 
-![A highlight crosses checking accounts. The same line changes to switching with an arrow from account 2 to account 3.](docs/status.svg)
+<p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/status.svg">
+  <img src="docs/status.gif" alt="Relay checks profiles, shows the switch from 2 to 3, then updates the terminal title to codex · 3 · web.">
+</picture>
+</p>
 
-An arrow from the old account to the new one replaces the status line. In Kitty, both account numbers stay in the window title for about three seconds while you work in Codex. The title then settles on the active account and project, `codex · 3 · web`.
+The arrow shows a switch from profile 2 to profile 3. If a profile hits a usage limit, Relay can open a **new chat** on another profile with the saved conversation.
+
+**History sharing is off by default.** Enable [`share_history`](#configuration) only for profiles allowed to access the same project and conversation.
 
 ## Quick start
 
@@ -20,7 +27,32 @@ source "$HOME/.local/bin/codex-relay.zsh"
 codex --demo
 ```
 
-`codex --demo` previews a check and a switch in four seconds. Run `codex --demo queue` to include a sample countdown. Both demos run offline and leave your accounts and power settings alone.
+All three demos run offline and leave your accounts and sleep settings untouched. Try `codex --demo start` for profile selection or `codex --demo queue` for the countdown.
+
+<details>
+<summary><strong>Watch startup and the queue</strong></summary>
+
+**`codex --demo start`** shows Relay checking profiles and selecting account 12. The moon turns green when sleep protection is confirmed.
+
+<p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/start.png">
+  <img src="docs/start.gif" alt="The clock changes to a star and the second line reads account 12 selected.">
+</picture>
+</p>
+
+**`codex --demo queue`** shows the next reset in local time, a countdown and the profile expected to become available.
+
+<p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/queue.png">
+  <img src="docs/queue.gif" alt="The countdown runs down for profile 3, then Relay shows the switch from 2 to 3.">
+</picture>
+</p>
+
+The GIFs use terminal output from Relay 1.3.0 with sample profiles. See [Rio and Kitty](#rio-and-kitty) for the animated icons.
+
+</details>
 
 For your first sign-in, run `command codex login`. If you already use Codex, try `codex acc ls`. Add this line to `~/.zshrc` to enable Relay in new tabs.
 
@@ -48,7 +80,7 @@ The installer copies one binary and the shell function to `~/.local/lib/codex-re
 | Check sign-in without restarting the server | `codex acc login work status` |
 | Archive an idle profile and its local history | `codex acc rm work` |
 | Check sleep protection | `codex nosleep status` |
-| Preview a switch without launching Codex | `codex --demo` or `codex --demo queue` |
+| Preview startup, a switch or the queue | `codex --demo start`, `codex --demo` or `codex --demo queue` |
 | Show help or the Relay version | `codex acc help` or `codex --relay-version` |
 
 ### Add a profile
@@ -61,13 +93,20 @@ To remove a profile from rotation, close its windows and run `codex acc rm work`
 
 ### Find a conversation
 
-In this example, `Night Train` started on account 2 and continued on accounts 4 and 3. Run `codex web resume "Night Train"` to open the latest part. Use `"Night Train #2"` to return to the second one.
+Run `codex resume` in the project folder. With a [project shortcut](#configuration) you can also run `codex web resume` from anywhere.
 
-![The codex web resume picker has Night Train #3 selected on account 3. The footer shows accounts 2 → 4 → 3.](docs/resume.svg)
+<p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/resume.svg">
+  <img src="docs/resume.gif" alt="Searching for night narrows the list to three Night Train chats. The second is on profile 4. The chain runs from 2 to 4 to 3.">
+</picture>
+</p>
 
-Press `/` in `codex resume` and enter part of a title, ID or profile name. Press `Enter` to apply the filter. Use `↑` and `↓` to select a row, then `Enter` to open it. `OPEN` marks a conversation in another window. A `↳` marks a continuation.
+1. Press `/`, type part of a title, ID or profile name and press `Enter` to apply the filter.
+2. Use `↑` and `↓` to inspect each part. A `↳` marks a continuation. `OPEN` means the chat is already open in another window.
+3. Press `Enter` to resume. If you know the name, use `codex resume "Night Train"` for the latest part or `codex resume "Night Train #2"` for the chat on profile 4.
 
-Each chain starts at `#1`. Three switches that create new chats take you to `#4`. Reopening the same chat keeps its number. The detail area shows the sequence of accounts. A missing account appears as `…` when its place is known. An account filter still shows the original part numbers.
+Each chain starts at `#1`. Reopening the same chat keeps its number. The detail area shows the sequence of accounts. A missing account appears as `…` when its place is known. An account filter still shows the original part numbers.
 
 Press `n` on any part, type a name without the number and press `Enter`. The name applies to the whole chain in Relay. Press `Esc` to cancel. To remove a local name, press `n`, then `Enter` with an empty field. Original Codex titles remain searchable. A name shared by separate chains requires a choice in the menu.
 
@@ -75,13 +114,15 @@ The picker reads local history. Relay checks availability only after you choose 
 
 ### Name new chats
 
-Set `"english_titles": true` in [Relay’s configuration](#configuration) to ask Codex for a specific English title once it understands the first task. The hint uses the current interactive chat and leaves the language of replies alone. Relay skips this hint for an explicit Codex config profile or existing developer instructions. The generated title depends on the model and the availability of the title tool.
+Use `codex --title "Night Train"` to pick a name. After your first message, Relay saves it locally and asks Codex to set `Night Train #1`. A failed native rename leaves the local name available in Relay.
 
-For an exact title, start with `codex web --title "Night Train"`. Relay saves the name locally after the first message and asks the local Codex app server to set `Night Train #1`. With English titles enabled, Relay carries a known name to the next profile and sets the next number directly. If the topic is still unknown, the continuation prompt asks Codex to name the chat from the history. A failed native rename leaves the conversation available in Relay.
+For automatic naming, set `"english_titles": true` in [Configuration](#configuration). Codex gets one hint to name a new interactive chat in English without changing the language of replies. This depends on the model and its title tool. Relay carries a known name to the next profile and increments the number. If the topic is still unknown, the continuation prompt asks Codex to name the chat from its history.
+
+Relay skips the hint if you pass `--profile` or already have `developer_instructions`. When it adds the hint, Relay also passes `--no-daemon`. This selects the embedded mode required for per-chat instructions and avoids a startup warning in Codex CLI 0.179.0.
 
 ### What happens during a switch
 
-With `share_history` enabled, Relay checks available accounts as soon as Codex reports a usage limit. Once it finds a destination, `checking accounts` gives way to `switching  2 ───────→ 3`. Both numbers are visible from the first frame. Relay checks profiles and prepares the history during the existing grace period. The animation adds no extra wait.
+With `share_history` enabled, Relay checks profiles and prepares the transcript as soon as Codex reports a usage limit. In Rio and Kitty the arrow stays visible for at least 0.8 seconds with the default settings. The window title changes from `codex · 2 · web` to `codex · 3 · web` when the new client starts.
 
 **How Relay chooses a destination for the conversation**
 
@@ -91,20 +132,20 @@ With `share_history` enabled, Relay checks available accounts as soon as Codex r
 
 The same rules apply when `resume` automatically transfers a conversation because its owner is unavailable. Fresh launches, native resumes and explicitly selected profiles such as `codex 2 resume <ID>` keep their usual behavior. The part count measures the transcript the new chat will read and excludes command output.
 
-A fast `resume` in Kitty can show the switch in the title alone. When no profile is available, the queue stays visible during repeat checks.
+When you launch directly in Rio or Kitty, profile checks run during the animation. The check appears for at least 0.76 seconds and the result for another 0.8 seconds.
 
-```text
-☾  no-sleep active
-◷  in queue · next reset 22:54:18 · 03:49 · account 4
-```
-
-Each waiting window shows the reset for its own place in the queue. In this example, account 4 has 3 minutes and 49 seconds until its next known reset, shown in local time. Relay checks again before launching. A different profile may become free sooner. If there is no confirmed reset time for this window, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message. The title keeps the previous profile until the switch.
+If you join the queue, each waiting window shows the next reset for its own place in line. Relay checks again before launching because another profile may become available sooner. Without a known reset time, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message.
 
 ### Read the limits view
 
-![Four example profiles in codex acc ls. Profile 1 is busy, 2 is at its five-hour limit, and 3 and 4 are ready.](docs/accounts.svg)
+Run `codex acc ls`. Here profile 1 is working on `web` and profile 2 has 18 minutes until its five-hour limit resets. `Next → 3` marks the current candidate for a new chat. Relay checks availability again at launch.
 
-Profile `1` is working on `web`. Profile `2` has 18 minutes to go before its five-hour window resets. `Next → 3` is the current candidate for a fresh launch. Relay checks it again before starting the client.
+<p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/accounts.svg">
+  <img src="docs/accounts.gif" alt="Four sample profiles. Profile 1 is busy, 2 is at its limit, and 3 and 4 are ready. The demo shows reset dates, profile details and both tabs.">
+</picture>
+</p>
 
 | Key | Action |
 | --- | --- |
@@ -141,7 +182,7 @@ All switches in the [example configuration](examples/config.example.json) start 
 | `auto_no_sleep` | Manage sleep protection while Relay is running |
 | `sandbox`, `approval` | Optional defaults for `--sandbox` and `--ask-for-approval` |
 
-Explicit CLI options take priority. A fresh installation leaves permission settings to Codex. For Codex CLI 0.178.0, `approval` accepts `on-request` or `never`. Omit it to use the CLI default.
+Explicit CLI options take priority. A fresh installation leaves permission settings to Codex. Relay accepts `on-request` or `never` for `approval`. Omit it to use the CLI default.
 
 <details>
 <summary><strong>What does a continuation share?</strong></summary>
@@ -171,12 +212,26 @@ Arrange windows yourself. Relay leaves their positions and Spaces alone. Upgradi
 
 </details>
 
+### Rio and Kitty
+
+Relay works with standard Unicode symbols. For the animated icons shown in the demos, install the optional fonts. You can keep your terminal palette and Codex syntax theme.
+
+- **Rio** — install [CodexHUDMotion.ttf](assets/CodexHUDMotion.ttf) and [CodexHUDv4.ttf](assets/CodexHUDv4.ttf) in `~/Library/Fonts`. Merge the [Rio example](examples/rio.toml) into `~/.config/rio/config.toml`. Preserve existing `env-vars` and `[fonts]` entries. Restart Rio and try `codex --demo start`. The moon and stars each cycle through 36 frames. The clock uses CodexHUDv4.
+- **Kitty** — install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf), add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty for the classic moon and clock.
+
+`no-sleep mode …` means Relay is waiting for macOS. A green `no-sleep active` confirms protection. If the request fails, Relay shows `no-sleep off`. Check the current setting with `codex nosleep status`.
+
 <details>
-<summary><strong>Match the Kitty preview</strong></summary>
+<summary><strong>Missing colors or icons?</strong></summary>
 
-Install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf) in `~/Library/Fonts`, add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty. Try `codex --demo`. Without the font Relay uses Unicode symbols. The color effect works in Kitty and terminals with `COLORTERM=truecolor` or `24bit`. Relay skips the temporary title inside tmux and GNU Screen.
+If the terminal inherited `NO_COLOR=1`, try the demo and a chat with colors enabled for those commands only.
 
-`CODEX_HUD_FONT=0` forces the Unicode fallback. `NO_COLOR=1` disables colors. With `--no-alt-screen` Relay updates a single line in place. The moon appears when sleep protection is active.
+```sh
+(unset NO_COLOR && codex --demo)
+(unset NO_COLOR && codex)
+```
+
+If symbols appear as empty boxes, try `CODEX_HUD_FONT=0 codex --demo` for standard Unicode. With `--no-alt-screen`, Relay updates one line in place. Inside tmux and GNU Screen it skips the startup animation and the temporary preview title.
 
 </details>
 
@@ -213,4 +268,6 @@ cargo test --locked
 
 The tests use temporary homes, a fake client, pseudo-terminals and simulated power settings. They require no sign-in.
 
-Independent project tested with Codex CLI `0.178.0` on macOS. Relay depends on the local conversation format and `codex app-server` responses.
+To rebuild the optional motion font, run `python3 assets/build_motion.py` with [fontTools](https://github.com/fonttools/fonttools) installed.
+
+Independent project tested with Codex CLI `0.179.0` and Rio `0.5.32` on macOS. Relay depends on the local conversation format and `codex app-server` responses.
