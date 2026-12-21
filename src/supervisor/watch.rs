@@ -1,5 +1,6 @@
 //! Match new events to the active, root CLI conversation in this directory.
 //! Never use a message string, an old limit, or a background task as a signal.
+use super::model::Choice;
 use crate::{
     activity::{self, Lease},
     history, operations,
@@ -41,6 +42,7 @@ fn remember(locks: &Path, id: &str) -> Result<()> {
 #[derive(Default, Debug)]
 pub struct Events {
     pub limit: bool,
+    choice: Option<Choice>,
     pub user: bool,
     parent: Option<String>,
     pub turn: bool,
@@ -51,6 +53,9 @@ impl Events {
             && !timestamp(&record["timestamp"]).is_some_and(|n| n >= start - 2.)
         {
             return;
+        }
+        if let Some(choice) = Choice::from_record(record) {
+            self.choice = Some(choice);
         }
         work.observe(record);
         if let Some((text, _)) = history::user_input(record) {
@@ -124,6 +129,7 @@ pub struct Watch<'a> {
     pub tracked: Option<Conversation>,
     pub switched: bool,
     pub saw_user: bool,
+    pub choice: Option<Choice>,
     pub fresh: bool,
     pub work: operations::Operations,
 }
@@ -167,6 +173,7 @@ impl<'a> Watch<'a> {
             writer: false,
             switched: false,
             saw_user: false,
+            choice: None,
             fresh: false,
             work: operations::Operations::default(),
         };
@@ -289,6 +296,7 @@ impl<'a> Watch<'a> {
             self.tracked = Some(row);
             self.work = operations::Operations::default();
             self.saw_user = false;
+            self.choice = None;
             self.publish()?;
         }
         Ok(())
@@ -307,7 +315,7 @@ impl<'a> Watch<'a> {
         if m.len() == state.offset {
             return Ok(Events::default());
         }
-        let events = Events::read(
+        let mut events = Events::read(
             &item.path,
             &mut state.offset,
             self.start,
@@ -316,6 +324,9 @@ impl<'a> Watch<'a> {
         )?;
         if events.user && !self.saw_user && self.fresh {
             self.tracked.as_mut().unwrap().parent = events.parent.clone();
+        }
+        if events.choice.is_some() {
+            self.choice = events.choice.take();
         }
         self.saw_user |= events.user;
         Ok(events)

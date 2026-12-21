@@ -164,6 +164,14 @@ Run `codex acc ls`. Here profile 1 is working on `web` and profile 2 has 18 minu
 
 Email addresses appear in the accounts tab and details. Piping `codex acc ls` produces a plain limits table.
 
+### Model and reasoning effort
+
+On `codex resume` and when continuing on another profile, Relay restores the model and reasoning effort from the selected chat’s latest recorded turn. Two chats can keep GPT-6.3 Astra Low and Persistent independently. Send a message after using `/model` so Codex records the choice. Relay leaves the shared `config.toml` unchanged.
+
+Explicit `-m` and `-c model_reasoning_effort=low` options take precedence for their respective fields when opening a chat. A later in-chat selection applies to subsequent transfers. Codex chooses the initial settings for an explicit config profile or `--ignore-user-config`. Explicit providers and `--oss` keep their original flags.
+
+To set effort for one chat’s next resume, create `~/.config/codex-relay/next/<thread-id>.json` containing `{"turn_id":"<last-turn-id>","effort":"low"}`. The file stops applying after the next recorded turn. An open window finishes its current response with the existing settings.
+
 ## Configuration
 
 To set project shortcuts and enable English chat titles, create `~/.config/codex-relay/config.json`. Replace the example paths with your own.

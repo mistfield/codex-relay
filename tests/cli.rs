@@ -22,6 +22,8 @@ mod history;
 mod install;
 #[path = "cli/launch.rs"]
 mod launch;
+#[path = "cli/model.rs"]
+mod model;
 #[path = "cli/naming.rs"]
 mod naming;
 #[path = "cli/power.rs"]

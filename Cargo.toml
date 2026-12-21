@@ -1,6 +1,6 @@
 [package]
 name = "codex-relay"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2024"
 rust-version = "1.90"
 description = "A local Codex CLI launcher for macOS with profile selection and conversation search"

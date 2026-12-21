@@ -1,5 +1,6 @@
 //! Launch the real Codex client on the user's terminal, preserving exit status
 //! and leaving the active client in place if local history cannot be read.
+mod model;
 mod naming;
 mod watch;
 use crate::{
@@ -29,6 +30,7 @@ struct ClientExit {
     code: i32,
     limit: Option<Conversation>,
     missing_request: bool,
+    choice: Option<model::Choice>,
 }
 
 // Keep supervising the same client while jobs finish. It still owns the
@@ -209,6 +211,7 @@ impl Launch<'_> {
             code,
             limit: if hit { watch.tracked } else { None },
             missing_request,
+            choice: watch.choice,
         })
     }
 }
@@ -250,6 +253,12 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     );
     let mut exhausted = HashMap::new();
     let mut previous: Option<String> = None;
+    let use_choice = !cli.has_any(&["--oss", "--local-provider", "config:model_provider"]);
+    let mut choice = source
+        .as_ref()
+        .filter(|_| use_choice)
+        .and_then(model::Choice::saved);
+    let mut live = false;
     let mut pending = cli.requests.first().map_or("", String::as_str);
     let mut images = cli.image_flags.as_slice();
     if hud.enabled {
@@ -310,7 +319,10 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             if !io::stderr().is_terminal() {
                 eprintln!("New chat from local history  ·  account {preferred} → {name}");
             }
-            let mut flags = cli.flags.clone();
+            let mut flags = cli.transfer_flags(
+                live,
+                live && choice.as_ref().is_some_and(model::Choice::has_effort),
+            );
             flags.extend_from_slice(images);
             if !images.is_empty() {
                 // --image accepts multiple paths. Terminate its values
@@ -346,11 +358,22 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             native,
         };
         let mut argv = cli.with_defaults(argv, &app.config);
+        if let Some(choice) = &choice {
+            choice.configure(&mut argv, cli, live);
+        }
         naming.configure(&mut argv, cli, profile, &cwd);
         let result = client.run(argv, &mut hud, naming)?;
         let Some(saved) = result.limit else {
             return Ok(result.code);
         };
+        if let Some(current) = result.choice.filter(|_| use_choice) {
+            choice = Some(current);
+            live = true;
+        } else if source.as_ref().is_none_or(|s| s.id != saved.id) && !result.missing_request {
+            // A different conversation with no recorded preferences.
+            choice = None;
+            live = false;
+        }
         probe::invalidate(app)?;
         cli.check_transfer()?;
         if !app.config.share_history {

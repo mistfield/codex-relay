@@ -146,6 +146,9 @@ pub struct Client {
     pub cd: Option<PathBuf>,
     pub passthrough: bool,
     pub flags: Vec<String>,
+    // Indices in flags, never in native argv or in an image/prompt.
+    model_flags: Vec<std::ops::Range<usize>>,
+    effort_flags: Vec<std::ops::Range<usize>>,
     pub image_flags: Vec<String>,
     pub requests: Vec<String>,
     unsupported: Vec<String>,
@@ -234,6 +237,14 @@ impl Client {
                         }
                         c.image_flags.extend_from_slice(&pair)
                     } else if VALUES.contains(&key) {
+                        let span = c.flags.len()..c.flags.len() + pair.len();
+                        let setting = matches!(key, "-c" | "--config")
+                            .then(|| raw.split('=').next().unwrap().trim());
+                        if matches!(key, "-m" | "--model") || setting == Some("model") {
+                            c.model_flags.push(span);
+                        } else if setting == Some("model_reasoning_effort") {
+                            c.effort_flags.push(span);
+                        }
                         c.flags.extend_from_slice(&pair)
                     } else {
                         c.unsupported.push(key.to_owned())
@@ -336,6 +347,22 @@ impl Client {
         }
         prefix.extend(argv);
         prefix
+    }
+    // A later /model selection can supersede even explicit startup options.
+    pub fn transfer_flags(&self, replace_model: bool, replace_effort: bool) -> Vec<String> {
+        let mut flags = self.flags.clone();
+        let mut remove = vec![];
+        if replace_model {
+            remove.extend_from_slice(&self.model_flags);
+        }
+        if replace_effort {
+            remove.extend_from_slice(&self.effort_flags);
+        }
+        remove.sort_by_key(|range| range.start);
+        for range in remove.into_iter().rev() {
+            flags.drain(range);
+        }
+        flags
     }
     pub fn check_transfer(&self) -> Result<()> {
         if !matches!(self.command.as_str(), "" | "resume") || !self.unsupported.is_empty() {
