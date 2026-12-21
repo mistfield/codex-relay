@@ -689,6 +689,16 @@ impl Status {
             title(&regular);
         }
     }
+    // The client still owns the screen. Use only the window title.
+    pub fn finishing(&self, account: &str, remaining: Option<u64>) {
+        if self.enabled {
+            let suffix = remaining.map_or_else(
+                || self.project.clone(),
+                |s| format!("waiting for commands · {}:{:02}", s / 60, s % 60),
+            );
+            title(&format!("codex · {account} · {suffix}"));
+        }
+    }
 }
 impl Drop for Status {
     fn drop(&mut self) {

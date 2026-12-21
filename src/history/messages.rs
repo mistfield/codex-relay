@@ -5,7 +5,7 @@ use crate::runtime;
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const RAW: u8 = 1;
 const LEGACY: u8 = 2;
@@ -206,8 +206,7 @@ fn decode(url: &str) -> Option<(&'static str, Vec<u8>)> {
 
 // A log can mention arbitrary paths. Do not follow links, copy non-images or
 // use a possibly changed clipboard file in preference to the recorded bytes.
-fn local_image(path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let path = Path::new(path);
+fn local_image(path: &Path) -> Option<(&'static str, Vec<u8>)> {
     if !path.is_absolute() {
         return None;
     }
@@ -226,19 +225,28 @@ fn local_image(path: &str) -> Option<(&'static str, Vec<u8>)> {
     Some((ext, data))
 }
 
+// A changed ancestor may invalidate several already parsed documents.
+// Keep temporary paths, not open files or image bytes, until the whole
+// chain has been validated. Dropping a rejected document removes its files.
+pub(super) type Images = Vec<(tempfile::TempPath, PathBuf)>;
+
 pub(super) struct Messages<'a> {
     folder: &'a Path,
+    previous: Option<&'a Path>,
     id: &'a str,
     serial: usize,
+    staged: Images,
     current: Option<Message>,
     turns: Vec<Turn>,
 }
 impl<'a> Messages<'a> {
-    pub fn new(folder: &'a Path, id: &'a str) -> Self {
+    pub fn new(folder: &'a Path, id: &'a str, previous: Option<&'a Path>) -> Self {
         Self {
             folder,
+            previous,
             id,
             serial: 0,
+            staged: vec![],
             current: None,
             turns: vec![],
         }
@@ -273,13 +281,22 @@ impl<'a> Messages<'a> {
         let mut prefix = String::new();
         for (i, image) in msg.images.iter().enumerate() {
             self.serial += 1;
-            let data = decode(&image.embedded).or_else(|| local_image(&image.local));
+            let stem = format!("image-{}-{}", self.id, self.serial);
+            let data = decode(&image.embedded).or_else(|| match self.previous {
+                // A clipboard filename can point at different content by now.
+                // An absent saved copy must stay unavailable.
+                Some(dir) => ["png", "jpg", "webp", "gif"].into_iter().find_map(|ext| {
+                    let path = dir.join(format!("{stem}.{ext}"));
+                    local_image(&path)
+                }),
+                None => local_image(Path::new(&image.local)),
+            });
             let label = if let Some((ext, bytes)) = data {
-                let path = self
-                    .folder
-                    .join(format!("image-{}-{}.{ext}", self.id, self.serial));
-                runtime::write_private(&path, bytes)?;
-                path.display().to_string()
+                let path = self.folder.join(format!("{stem}.{ext}"));
+                let file = runtime::stage_private(&path, bytes)?.into_temp_path();
+                let label = path.display().to_string();
+                self.staged.push((file, path));
+                label
             } else {
                 "вложение недоступно".to_owned()
             };
@@ -301,8 +318,8 @@ impl<'a> Messages<'a> {
         });
         Ok(())
     }
-    pub fn finish(mut self) -> Result<Vec<Turn>> {
+    pub fn finish(mut self) -> Result<(Vec<Turn>, Images)> {
         self.flush()?;
-        Ok(self.turns)
+        Ok((self.turns, self.staged))
     }
 }

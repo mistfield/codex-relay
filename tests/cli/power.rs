@@ -106,3 +106,128 @@ fn administrative_operation_is_not_a_live_window() {
     automatic(&l);
     assert_eq!(l.activity("transitions"), ["1", "0"]);
 }
+
+fn close_tabs(first_protected: bool, second_protected: bool) -> (Vec<String>, bool) {
+    let l = setup();
+    let fixture = l.bin.join("codex");
+    let code = read(&fixture).replace("$HOME/release", "$HOME/release-$id");
+    executable(&fixture, &code);
+    l.settings(json!({"auto_no_sleep":first_protected}));
+    let mut first = command(&l, &["1"]).env("HOLD", "1").spawn().unwrap();
+    wait_for(|| l.activity("launches") == ["1"]);
+    l.settings(json!({"auto_no_sleep":second_protected}));
+    let mut second = command(&l, &["2"]).env("HOLD", "1").spawn().unwrap();
+    wait_for(|| l.activity("launches") == ["1", "2"]);
+    assert_eq!(l.count(), 2);
+    assert_eq!(
+        l.locks.join(AUTO).exists(),
+        first_protected || second_protected
+    );
+    l.put("release-1", "");
+    assert!(first.wait().unwrap().success());
+    assert_eq!(l.count(), 1);
+    assert_eq!(l.locks.join(AUTO).exists(), second_protected);
+    assert_eq!(
+        read(l.home.join("state")).trim(),
+        if second_protected { "1" } else { "0" }
+    );
+    l.put("release-2", "");
+    assert!(second.wait().unwrap().success());
+    assert_eq!(l.count(), 0);
+    (l.activity("transitions"), l.locks.join(AUTO).exists())
+}
+
+#[test]
+fn disabling_auto_sleep_while_another_tab_exists_restores_sleep_on_last_exit() {
+    let (transitions, marker) = close_tabs(true, false);
+    assert_eq!(transitions, ["1", "0"], "auto marker remains: {marker}");
+    assert!(!marker);
+}
+
+#[test]
+fn control_two_auto_tabs_restore_sleep_on_last_exit() {
+    let (transitions, marker) = close_tabs(true, true);
+    assert_eq!(transitions, ["1", "0"]);
+    assert!(!marker);
+}
+
+#[test]
+fn control_enabling_auto_sleep_after_launch_also_restores_sleep() {
+    let (transitions, marker) = close_tabs(false, true);
+    assert_eq!(transitions, ["1", "0"]);
+    assert!(!marker);
+}
+
+#[test]
+fn two_unprotected_windows_never_toggle_sleep() {
+    let (transitions, marker) = close_tabs(false, false);
+    assert!(transitions.is_empty() && !marker);
+}
+
+#[test]
+fn manual_takeover_survives_the_last_protected_exit() {
+    let l = setup();
+    let mut child = command(&l, &["1"]).env("HOLD", "1").spawn().unwrap();
+    wait_for(|| l.activity("launches") == ["1"]);
+    assert!(l.locks.join(AUTO).exists());
+    run(&mut command(&l, &["nosleep", "on"]), 0);
+    l.put("release", "");
+    assert!(child.wait().unwrap().success());
+    assert!(l.locks.join(MANUAL).exists());
+    assert!(!l.locks.join(AUTO).exists());
+    assert_eq!(l.activity("transitions"), ["1"]);
+    run(&mut command(&l, &["nosleep", "off"]), 0);
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
+}
+
+#[test]
+fn skip_power_does_not_hold_another_windows_protection() {
+    let l = setup();
+    let mut child = command(&l, &["2"])
+        .env("HOLD", "1")
+        .env("CODEX_RELAY_SKIP_POWER", "1")
+        .spawn()
+        .unwrap();
+    wait_for(|| l.activity("launches") == ["2"]);
+    assert!(l.activity("transitions").is_empty());
+    automatic(&l);
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
+    assert!(!l.locks.join(AUTO).exists());
+    l.put("release", "");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
+}
+
+#[test]
+fn a_legacy_window_already_running_with_sleep_on_cannot_keep_a_new_assertion() {
+    let l = setup();
+    // Relay 1.3.2 published the active client after its power decision.
+    let lock = l.lock(
+        "2",
+        json!({"updated_at": 100., "rollout_path": null, "profile_dir": l.profile(2)}),
+    );
+    automatic(&l);
+    assert_eq!(l.activity("transitions"), ["1", "0"]);
+    assert!(!l.locks.join(AUTO).exists());
+    fs::remove_file(lock).unwrap();
+}
+
+#[test]
+fn a_new_tab_can_finish_restoration_for_an_older_relay() {
+    let l = setup();
+    l.put("state", "1");
+    fs::write(l.locks.join(AUTO), "auto\n").unwrap();
+    let lock = l.lock(
+        "2",
+        json!({"updated_at":100., "rollout_path":null, "profile_dir":l.profile(2)}),
+    );
+    l.settings(json!({"auto_no_sleep":false}));
+    let mut child = command(&l, &["1"]).env("HOLD", "1").spawn().unwrap();
+    wait_for(|| l.activity("launches") == ["1"]);
+    assert!(l.activity("transitions").is_empty());
+    fs::remove_file(lock).unwrap();
+    l.put("release", "");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(l.activity("transitions"), ["0"]);
+    assert!(!l.locks.join(AUTO).exists());
+}

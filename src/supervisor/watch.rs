@@ -2,7 +2,7 @@
 //! Never use a message string, an old limit, or a background task as a signal.
 use crate::{
     activity::{self, Lease},
-    history,
+    history, operations,
     profiles::Profile,
     runtime::{self, now},
     sessions::{self, Conversation},
@@ -41,43 +41,39 @@ fn remember(locks: &Path, id: &str) -> Result<()> {
 #[derive(Default, Debug)]
 pub struct Events {
     pub limit: bool,
-    pub command: bool,
     pub user: bool,
     parent: Option<String>,
-    turn: bool,
+    pub turn: bool,
 }
 impl Events {
-    fn add(&mut self, record: &Value, start: f64) {
+    fn add(&mut self, record: &Value, start: f64, work: &mut operations::Operations) {
         if !record["timestamp"].is_null()
             && !timestamp(&record["timestamp"]).is_some_and(|n| n >= start - 2.)
         {
             return;
         }
-        let p = &record["payload"];
-        if !self.user
-            && let Some((text, _)) = history::user_input(record)
-        {
+        work.observe(record);
+        if let Some((text, _)) = history::user_input(record) {
+            if !self.user {
+                self.parent = sessions::parent(&text);
+            }
             self.user = true;
-            self.parent = sessions::parent(&text);
             self.turn = true;
-        }
-        if record["type"] != "event_msg" {
-            return;
-        }
-        match p["type"].as_str() {
-            Some("task_complete") => {
-                self.limit |= p["error"]["codex_error_info"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("usage_limit_exceeded"));
-            }
-            Some("task_started") => self.turn = true,
-            Some("item_completed") if p["item"]["type"] == "CommandExecution" => {
-                self.command = true
-            }
-            _ => {}
+            self.limit = false;
+        } else if record["type"] == "event_msg" && record["payload"]["type"] == "task_started" {
+            self.turn = true;
+            self.limit = false;
+        } else if operations::limit(record) {
+            self.limit = true;
         }
     }
-    fn read(path: &Path, offset: &mut u64, start: f64, finished: bool) -> io::Result<Self> {
+    fn read(
+        path: &Path,
+        offset: &mut u64,
+        start: f64,
+        finished: bool,
+        work: &mut operations::Operations,
+    ) -> io::Result<Self> {
         let mut log = sessions::open_log(path)?;
         log.seek(SeekFrom::Start(*offset))?;
         let mut result = Events::default();
@@ -93,7 +89,7 @@ impl Events {
             }
             *offset += n as u64;
             if let Ok(record) = serde_json::from_slice::<Value>(&buf) {
-                result.add(&record, start);
+                result.add(&record, start, work);
             }
         }
         Ok(result)
@@ -129,6 +125,7 @@ pub struct Watch<'a> {
     pub switched: bool,
     pub saw_user: bool,
     pub fresh: bool,
+    pub work: operations::Operations,
 }
 
 impl<'a> Watch<'a> {
@@ -171,6 +168,7 @@ impl<'a> Watch<'a> {
             switched: false,
             saw_user: false,
             fresh: false,
+            work: operations::Operations::default(),
         };
         watch.publish()?;
         Ok(watch)
@@ -250,8 +248,13 @@ impl<'a> Watch<'a> {
                 continue;
             }
             if old {
-                let events =
-                    Events::read(&path, &mut offset, self.start.max(newest - 0.5), finished)?;
+                let events = Events::read(
+                    &path,
+                    &mut offset,
+                    self.start.max(newest - 0.5),
+                    finished,
+                    &mut operations::Operations::default(),
+                )?;
                 if !events.turn {
                     continue;
                 }
@@ -276,6 +279,7 @@ impl<'a> Watch<'a> {
                 title: String::new(),
                 chain: Default::default(),
                 modified,
+                non_interactive: meta["source"] == "exec",
                 parent: None,
             });
         }
@@ -283,6 +287,7 @@ impl<'a> Watch<'a> {
             self.writer |= self.writer(&row.id);
             self.switched |= self.tracked.is_some();
             self.tracked = Some(row);
+            self.work = operations::Operations::default();
             self.saw_user = false;
             self.publish()?;
         }
@@ -302,7 +307,13 @@ impl<'a> Watch<'a> {
         if m.len() == state.offset {
             return Ok(Events::default());
         }
-        let events = Events::read(&item.path, &mut state.offset, self.start, finished)?;
+        let events = Events::read(
+            &item.path,
+            &mut state.offset,
+            self.start,
+            finished,
+            &mut self.work,
+        )?;
         if events.user && !self.saw_user && self.fresh {
             self.tracked.as_mut().unwrap().parent = events.parent.clone();
         }

@@ -109,13 +109,16 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn write_private(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
+pub fn stage_private(path: &Path, data: impl AsRef<[u8]>) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().expect("private file has a directory");
     private_dir(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data.as_ref())?;
     file.flush()?;
-    file.persist(path)?;
+    Ok(file)
+}
+pub fn write_private(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
+    stage_private(path, data)?.persist(path)?;
     Ok(())
 }
 pub fn read_small(path: &Path, limit: u64) -> io::Result<Vec<u8>> {

@@ -19,7 +19,7 @@ use std::{
     env,
     io::{self, IsTerminal},
     path::Path,
-    process::{Child, Command},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -31,24 +31,73 @@ struct ClientExit {
     missing_request: bool,
 }
 
-fn drain(child: &mut Child, watch: &mut Watch) -> Result<bool> {
-    let start = Instant::now();
-    let max = start + runtime::env_secs("CODEX_RELAY_MAX_DRAIN_SEC", 7.);
-    let mut end = max.min(start + runtime::env_secs("CODEX_RELAY_DRAIN_SEC", 4.));
-    while Instant::now() < end && runtime::signal() == 0 {
-        if child.try_wait()?.is_some() {
-            return Ok(false);
-        }
-        thread::sleep(Duration::from_millis(150));
-        if watch.read(false).is_ok_and(|evt| evt.command) {
-            end = max.min(end.max(Instant::now() + Duration::from_millis(1500)));
+// Keep supervising the same client while jobs finish. It still owns the
+// terminal and its profile lease. A server or a missing end event must not
+// hold the window forever.
+struct Drain {
+    id: String,
+    idle: Instant,
+    deadline: Instant,
+    last_notice: Option<u64>,
+}
+impl Drain {
+    fn new(id: &str) -> Self {
+        let start = Instant::now();
+        Self {
+            id: id.to_owned(),
+            idle: start + runtime::env_secs("CODEX_RELAY_DRAIN_SEC", 1.),
+            deadline: start + runtime::env_secs("CODEX_RELAY_MAX_DRAIN_SEC", 300.),
+            last_notice: None,
         }
     }
-    if child.try_wait()?.is_some() {
-        return Ok(false);
+
+    fn ready(&mut self, active: bool, hud: &Status, account: &str) -> bool {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return true;
+        }
+        if !active {
+            if self.last_notice.take().is_some() {
+                // Allow one final flush after observing the last completion.
+                self.idle = self.idle.max(now + Duration::from_millis(300));
+                hud.finishing(account, None);
+            }
+            return now >= self.idle;
+        }
+        let left = (self.deadline - now).as_secs() + 1;
+        if self.last_notice != Some(left) {
+            if hud.enabled {
+                hud.finishing(account, Some(left));
+            } else if self.last_notice.is_none() {
+                eprintln!("Waiting up to {left}s for running commands to finish.");
+            }
+            self.last_notice = Some(left);
+        }
+        false
     }
-    runtime::terminate(child, Duration::from_secs(3));
-    Ok(true)
+
+    fn update(
+        state: &mut Option<Self>,
+        watch: &Watch,
+        events: &watch::Events,
+        hud: &Status,
+        account: &str,
+    ) {
+        let id = watch.tracked.as_ref().map(|row| row.id.as_str());
+        if state
+            .as_ref()
+            .is_some_and(|d| events.turn || Some(d.id.as_str()) != id)
+        {
+            // The user resumed work or changed threads in the same client.
+            *state = None;
+            hud.finishing(account, None);
+        }
+        if events.limit
+            && let Some(id) = id
+        {
+            state.get_or_insert_with(|| Self::new(id));
+        }
+    }
 }
 
 struct Launch<'a> {
@@ -85,6 +134,7 @@ impl Launch<'_> {
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
         let mut hit = false;
+        let mut drain: Option<Drain> = None;
         let mut interrupted = false;
         let mut watching = true;
         loop {
@@ -99,23 +149,31 @@ impl Launch<'_> {
             }
             if watching {
                 match watch.poll(finished) {
-                    Ok(events) if events.limit => {
-                        hit = true;
-                        if !finished {
-                            interrupted = drain(&mut child, &mut watch)?;
+                    Ok(events) => {
+                        Drain::update(&mut drain, &watch, &events, hud, &self.profile.name);
+                        if let Some(wait) = &mut drain {
+                            hit = finished
+                                || wait.ready(watch.work.active(), hud, &self.profile.name);
+                        } else {
+                            naming.apply(self, &watch, finished);
                         }
-                        break;
                     }
                     Err(_) => {
+                        if drain.take().is_some() {
+                            hud.finishing(&self.profile.name, None);
+                        }
                         watching = false;
                         eprintln!(
                             "Relay monitoring stopped. Waiting for the current client to exit."
                         );
                     }
-                    Ok(_) => naming.apply(self, &watch, finished),
                 }
             }
-            if finished {
+            if hit || finished {
+                if !finished {
+                    runtime::terminate(&mut child, Duration::from_secs(3));
+                    interrupted = true;
+                }
                 break;
             }
             // Short interruptible waits keep fast commands responsive. A long
@@ -129,6 +187,9 @@ impl Launch<'_> {
         }
         let code = runtime::code(child.wait()?);
         hud.settle_title(true);
+        if drain.is_some_and(|d| d.last_notice.is_some()) {
+            hud.finishing(&self.profile.name, None);
+        }
         drop(saved);
         if (interrupted || hit && code != 0) && hud.enabled {
             ui::err(ui::RESET);
@@ -136,6 +197,11 @@ impl Launch<'_> {
         runtime::check()?;
         if hit {
             let _ = watch.read(true);
+            if watch.work.active() {
+                eprintln!(
+                    "Command completion is unconfirmed. Check the original work before retrying."
+                );
+            }
             naming.apply(self, &watch, true);
         }
         let missing_request = !watch.saw_user && !watch.switched;
@@ -171,11 +237,12 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         pin = owner.account.clone();
     }
     let interactive = !matches!(cli.command.as_str(), "exec" | "e" | "review");
-    let auto = app.config.auto_no_sleep && env::var("CODEX_RELAY_SKIP_POWER").as_deref() != Ok("1");
+    let skip_power = env::var("CODEX_RELAY_SKIP_POWER").as_deref() == Ok("1");
+    let auto = app.config.auto_no_sleep && !skip_power;
     // Drop order matters. Restore the display, release our slot, then check
     // whether this was the last client using automatically managed sleep.
-    let mut protection = power::Session::new(&app.locks);
-    let lease = Lease::new(&app.locks);
+    let mut protection = None;
+    let lease = Lease::new(&app.locks, auto);
     let mut hud = Status::new(
         interactive,
         cli.keys.contains("--no-alt-screen"),
@@ -217,6 +284,11 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         else {
             return Ok(1);
         };
+        // The published slot already counts as a protected window. Even
+        // a failed history read before start() must release that ownership.
+        if !started && !skip_power {
+            protection = power::Session::join(&app.locks, auto);
+        }
         let profile = &chosen.profile;
         let name = profile.name.as_str();
         // A profile can hit its limit before it records a prompt. Show the
@@ -256,7 +328,10 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             };
             (argv, plan())
         };
-        if !started && auto {
+        if !started
+            && auto
+            && let Some(protection) = &mut protection
+        {
             protection.start(&mut hud);
             if source.is_some() && !native && !hud.visible() {
                 hud.switching(from, name);

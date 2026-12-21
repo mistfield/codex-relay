@@ -212,18 +212,24 @@ impl Client {
                         c.keys
                             .insert(format!("config:{}", raw.split('=').next().unwrap().trim()));
                     }
-                    let mut pair = if inline.is_some() && key.starts_with("--") {
+                    let mut pair = if inline.is_some() && key == "-i" {
+                        // "-ifile" and "-i=file" take exactly one value. Splitting
+                        // them would make Codex consume the prompt as a second file.
+                        vec![arg.clone()]
+                    } else if inline.is_some() && key.starts_with("--") {
                         vec![format!("{key}={value}")]
                     } else {
                         vec![key.to_owned(), value]
                     };
                     if matches!(key, "-i" | "--image") {
-                        // A following option or -- delimits a list of paths.
-                        // Never mistake a second path for the resume ID.
-                        if inline.is_none()
-                            && let Some(count) =
-                                iter.as_slice().iter().position(|s| s.starts_with('-'))
-                        {
+                        // Like Codex, take the entire list through the next
+                        // option, --, or the end of argv. Paths can contain spaces.
+                        if inline.is_none() {
+                            let is_value = |s: &str| !s.starts_with('-') || s == "-";
+                            if !is_value(raw) {
+                                invalid!("Missing value for {key}.")
+                            }
+                            let count = iter.as_slice().iter().take_while(|s| is_value(s)).count();
                             pair.extend(iter.by_ref().take(count).cloned());
                         }
                         c.image_flags.extend_from_slice(&pair)
@@ -371,6 +377,27 @@ mod tests {
         );
         assert_eq!(cli.requests, ["--last"]);
         assert_eq!(parse(&["--", "login"]).command, "");
+    }
+    #[test]
+    fn images_follow_native_list_and_inline_boundaries() {
+        for flag in ["-i", "--image"] {
+            let cli = parse(&["resume", "topic", flag, "one", "a b", "three"]);
+            assert_eq!(cli.image_flags, [flag, "one", "a b", "three"]);
+            assert!(cli.requests.is_empty());
+            let cli = parse(&["resume", "topic", flag, "one", "a b", "--", "new prompt"]);
+            assert_eq!(cli.image_flags, [flag, "one", "a b"]);
+            assert_eq!(cli.requests, ["new prompt"]);
+            let cli = parse(&["resume", "topic", flag, "one", "two", "--search", "look"]);
+            assert_eq!(cli.image_flags, [flag, "one", "two"]);
+            assert_eq!(cli.flags, ["--search"]);
+            assert_eq!(cli.requests, ["look"]);
+        }
+        for flag in ["-ifile", "-i=file", "--image=file"] {
+            let cli = parse(&["resume", "topic", flag, "look"]);
+            assert_eq!(cli.image_flags, [flag]);
+            assert_eq!(cli.requests, ["look"]);
+            assert_eq!(cli.native_resume("id"), ["resume", "id", flag, "look"]);
+        }
     }
     #[test]
     fn guard_policies() {

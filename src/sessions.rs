@@ -47,6 +47,7 @@ pub struct Conversation {
     pub title: String,
     pub chain: Chain,
     pub modified: f64,
+    pub non_interactive: bool,
     pub parent: Option<String>,
 }
 pub fn open_log(path: &Path) -> io::Result<BufReader<File>> {
@@ -287,7 +288,7 @@ pub fn list(
         for (path, m) in rollouts(&profile.dir, lookup, 0.) {
             let Some((id, cwd, meta)) = open_log(&path)
                 .ok()
-                .and_then(|mut r| read_meta(&mut r, false))
+                .and_then(|mut r| metadata(&mut r, false))
             else {
                 continue;
             };
@@ -296,6 +297,7 @@ pub fn list(
             }
             let mut versions = names.remove(&id).unwrap_or_default();
             let title = versions.pop().unwrap_or_else(|| {
+                let meta = title(&meta["title"]);
                 if meta.is_empty() {
                     format!("Conversation {}", &id[..8])
                 } else {
@@ -308,6 +310,7 @@ pub fn list(
                 account: profile.name.clone(),
                 path,
                 modified: modified(&m),
+                non_interactive: meta["source"] == "exec",
                 parent: None,
                 chain: Chain {
                     aliases: versions,
@@ -350,7 +353,15 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
     }
     let folder = cli.cd.as_deref().unwrap_or(&local.folder);
     let scope = (!cli.keys.contains("--all")).then_some(folder);
-    let load = || browse(app, scope, &local.pin);
+    let load = || {
+        let mut rows = browse(app, scope, &local.pin)?;
+        // Filter after assigning chain numbers. Direct lookups and history
+        // links still have access to user-owned batch sessions.
+        if cli.identity().is_none() && !cli.keys.contains("--include-non-interactive") {
+            rows.retain(|row| !row.non_interactive);
+        }
+        Ok(rows)
+    };
     let item = if let Some(identity) = cli.identity() {
         let mut rows = if let Some(id) = cli.id() {
             let dir = scope.filter(|_| local.explicit || cli.cd.is_some());

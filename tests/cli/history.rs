@@ -339,7 +339,10 @@ fn attached_continuation_keeps_the_parent_and_a_private_image() {
     let l = Lab::new();
     l.shared();
     l.log(1, SID1, "Start", &l.web);
-    l.run(&["2", "resume", SID1, "-i", "example.png", "Compare it"], 0);
+    l.run(
+        &["2", "resume", SID1, "-i", "example.png", "--", "Compare it"],
+        0,
+    );
     // Codex treats every argument after -i as another path until a flag or --.
     assert_eq!(&l.argv("2")[1..4], ["-i", "example.png", "--"]);
     let mut msg = raw("user", l.argv("2").last().unwrap());
@@ -603,7 +606,19 @@ fn local_images_are_saved_privately_or_marked_unavailable() {
     let copy = path.with_file_name(format!("image-{SID2}-1.png"));
     assert_eq!(fs::read(&copy).unwrap(), png);
     assert!(note.contains(copy.to_str().unwrap()));
-    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    let index = path.with_file_name("sources-v1.json");
+    assert_eq!(
+        index.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved: Value = serde_json::from_str(&read(index)).unwrap();
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    let source = &saved[0];
+    assert_eq!(source["id"], SID2);
+    assert_eq!(source["end"], l.rollout(2, SID2).metadata().unwrap().len());
+    assert!(source["revision"].is_u64());
+    assert_eq!(source.as_object().unwrap().len(), 3);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 3);
 }
 
 #[test]

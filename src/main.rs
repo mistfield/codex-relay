@@ -29,6 +29,7 @@ mod args;
 mod config;
 mod history;
 mod login;
+mod operations;
 mod power;
 mod probe;
 mod profiles;

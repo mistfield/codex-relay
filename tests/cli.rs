@@ -12,6 +12,10 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "cli/continuity.rs"]
+mod continuity;
+#[path = "cli/drain.rs"]
+mod drain;
 #[path = "cli/history.rs"]
 mod history;
 #[path = "cli/install.rs"]

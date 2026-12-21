@@ -650,6 +650,27 @@ fn picker_resize_quit_needs_no_network() {
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }
 #[test]
+fn picker_includes_exec_only_when_requested_even_with_all_projects() {
+    let l = Lab::new();
+    l.log(1, SID1, "Interactive", &l.web);
+    let job = l.log(2, SID2, "Batch job", &l.web);
+    let mut header = meta(SID2, &l.web);
+    header["payload"]["source"] = json!("exec");
+    fs::write(job, records(&[header, user("Build")])).unwrap();
+    let mut picker = Pty::start(&mut l.cmd(&["resume", "--all"]));
+    picker.until("1/1");
+    picker.key("q");
+    let output = picker.finish(0);
+    assert!(output.contains("Interactive") && !output.contains("Batch job"));
+    let mut picker = Pty::start(&mut l.cmd(&["resume", "--all", "--include-non-interactive"]));
+    picker.until("1/2");
+    picker.key("/Batch job\r");
+    picker.until("1/1");
+    picker.key("\r");
+    picker.finish(0);
+    assert_eq!(&l.argv("2")[1..], ["resume", SID2]);
+}
+#[test]
 fn open_rows_are_visible_but_cannot_be_selected() {
     let l = Lab::new();
     l.log(1, SID1, "One", &l.web);
@@ -1083,4 +1104,41 @@ fn rejected_destination_is_the_next_source_in_the_title_only() {
     assert!(out.contains("codex · 1 → 2 · web") && out.contains("codex · 2 → 3 · web"));
     assert!(!out.contains("codex · 1 → 3 · web"));
     assert!(l.argv("3").last().unwrap().contains(SID1));
+}
+
+#[test]
+fn interrupting_the_command_wait_releases_the_profile_and_restores_the_terminal() {
+    let l = drain::setup();
+    l.put("interrupt-1", "");
+    let mut p = Pty::start(&mut active(&l, &["1"]));
+    let frame = p.until("waiting for commands");
+    assert!(frame.contains("\x1b]0;codex · 1 · waiting for commands"));
+    assert!(!frame.contains("private-"));
+    assert_eq!(l.count(), 1);
+    p.interrupt();
+    p.finish(130);
+    assert_eq!(l.count(), 0);
+    assert!(l.notes().is_empty());
+    assert_eq!(l.activity("launches"), ["1"]);
+}
+
+#[test]
+fn changing_turns_or_threads_during_the_wait_keeps_the_live_client() {
+    for another_thread in [false, true] {
+        let l = drain::setup();
+        let mut p = Pty::start(active(&l, &["1"]).env("HOLD", "yes"));
+        p.until("waiting for commands");
+        if another_thread {
+            l.log(1, SID2, "Other", &l.web);
+        } else {
+            drain::append(&l, user("New turn"));
+        }
+        p.until("codex · 1 · web");
+        assert_eq!(l.count(), 1);
+        assert!(l.notes().is_empty());
+        l.put("release", "");
+        p.finish(0);
+        assert_eq!(l.count(), 0);
+        assert_eq!(l.activity("launches"), ["1"]);
+    }
 }

@@ -93,6 +93,8 @@ To remove a profile from rotation, close its windows and run `codex acc rm work`
 
 Run `codex resume` in the project folder. With a [project shortcut](#configuration) you can also run `codex web resume` from anywhere.
 
+The picker and `codex resume --last` skip `exec` jobs by default, even with `--all`. Add `--include-non-interactive` to include those jobs. You can still open a specific job by ID or unique title.
+
 <p>
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/resume.svg">
@@ -121,6 +123,14 @@ Relay skips the hint if you pass `--profile` or already have `developer_instruct
 ### What happens during a switch
 
 With `share_history` enabled, Relay checks profiles and prepares the transcript as soon as Codex reports a usage limit. In Rio and Kitty the arrow stays visible for at least 0.8 seconds with the default settings. The window title changes from `codex · 2 · web` to `codex · 3 · web` when the new client starts.
+
+**What happens to running commands**
+
+When Codex reports a usage limit, Relay gives the client one second to finish writing events. If the log shows a command still running, Relay keeps the client open and its profile reserved for up to five minutes. The window title shows a countdown. Starting a new turn or changing chats in that window cancels the pending switch.
+
+For a long build or render, run `CODEX_RELAY_MAX_DRAIN_SEC=1800 codex` to allow up to 30 minutes from the time Relay detects the limit. `CODEX_RELAY_DRAIN_SEC` changes the initial pause. The overall deadline also caps this pause.
+
+Relay can only track work that Codex records. At the deadline Relay closes the old client. If the client exits on its own, the wait ends immediately. Either case can interrupt a command. Relay records known outcomes and unconfirmed work in `conversation.md` and asks the next chat to check before retrying. The summary omits command text and output.
 
 **How Relay chooses a destination for the conversation**
 
@@ -189,7 +199,11 @@ A normal resume opens the original conversation on its own profile with the same
 
 Relay collects user messages, replies and progress updates from linked sessions in the same working directory. It merges duplicate records of each message and saves available images alongside the transcript. If a previous log is unavailable, Relay checks the linked local snapshot for a matching session ID and working directory. The note flags gaps in the history.
 
-For a paginated fork, Relay reads the parent up to the recorded fork point. Later edits in the original thread stay there. To attach several images and a new request, separate the paths from the prompt with `--`, as in `codex resume "Fix the build" -i before.png after.png -- "Compare these screenshots"`.
+Starting in 1.3.3, Relay saves each log's ID, byte offset and checksum in `sources-v1.json`. A continuation inherits the conversation as it stood at handoff. Later messages stay in the original thread. Until the next turn begins, Relay can still pick up results for commands already in progress. If the index is missing or the recorded prefix has changed, Relay links to the matching saved transcript. Native Codex forks use the recorded fork point.
+
+On subsequent transfers, Relay uses the image embedded in the message or the saved copy. If both are missing, Relay marks the attachment unavailable. It never substitutes a new file at the old clipboard path.
+
+`codex resume "Fix the build" -i before.png after.png` attaches both files. To add a request, separate the paths from the prompt with `--`, as in `codex resume "Fix the build" -i before.png after.png -- "Compare these screenshots"`.
 
 `conversation.md` holds up to 180,000 bytes. For long conversations, Relay also saves the entire recovered transcript in order in `part-0001.md`, `part-0002.md` and so on, each up to 12,000 bytes. When the transcript exceeds the main file's limit, the overview prioritizes the original request and the latest corrections.
 
@@ -202,7 +216,9 @@ The Russian continuation prompt asks the new chat to read every part, follow the
 <details>
 <summary><strong>Sleep protection and manual window placement</strong></summary>
 
-`codex nosleep` enables manual protection, including closed-lid operation. `codex nosleep status` shows the current state. `codex nosleep off` restores normal sleep. A manual setting stays on until you turn it off. When Relay enabled sleep protection automatically, the last active window tries to restore normal sleep.
+`codex nosleep` enables manual protection, including closed-lid operation. `codex nosleep status` shows the current state. `codex nosleep off` restores normal sleep. A manual setting stays on until you turn it off.
+
+When Relay enables sleep protection automatically, it tries to restore normal sleep as the last protected tab closes. Each tab remembers its `auto_no_sleep` setting at launch. Tabs opened after you disable it do not extend protection.
 
 The system-wide `pmset` change may prompt for your macOS password. The display helper uses the built-in panel's brightness controls when macOS makes them available through the private DisplayServices framework.
 

@@ -319,8 +319,10 @@ pub fn choose(
                     chosen.profile.exists(),
                     "Profile {name} is no longer available."
                 );
-                lease.publish(json!({"account":name,"profile_dir":chosen.profile.dir,"cwd":req.cwd,
-                    "session_id":null,"requested_session_id":req.source,"power_active":req.continuing}))?;
+                lease.publish(
+                    json!({"account":name,"profile_dir":chosen.profile.dir,"cwd":req.cwd,
+                    "session_id":null,"requested_session_id":req.source}),
+                )?;
                 return Ok(Some(chosen.clone()));
             }
             // The fast-path candidate may have been taken by another window.

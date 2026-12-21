@@ -546,3 +546,96 @@ fn lookup_of_truncated_continuation_title_uses_read_only_index() {
     assert_eq!(l.argv("2")[2], SID2);
     assert_eq!(fs::read(&database).unwrap(), bytes);
 }
+
+#[test]
+fn last_respects_the_include_non_interactive_switch() {
+    let l = Lab::new();
+    let mut normal = meta(SID1, &l.web);
+    normal["payload"]["source"] = json!("cli");
+    let mut job = meta(SID2, &l.web);
+    job["payload"]["source"] = json!("exec");
+    let older = l.rollout(1, SID1);
+    fs::write(&older, records(&[normal, user("Interactive chat")])).unwrap();
+    fs::File::open(&older)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    fs::write(l.rollout(1, SID2), records(&[job, user("Batch run")])).unwrap();
+    l.run(&["resume", "--last"], 0);
+    let plain = l.argv("1")[2].clone();
+    l.run(&["resume", "--last", "--include-non-interactive"], 0);
+    let all = l.argv("1")[2].clone();
+    assert_eq!((plain, all), (SID1.to_owned(), SID2.to_owned()));
+}
+
+#[test]
+fn image_only_list_at_end_keeps_both_paths() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "Photos", &l.web);
+    l.run(&["2", "resume", SID1, "-i", "first.png", "second.png"], 0);
+    let args = l.argv("2");
+    assert!(
+        !args.last().unwrap().contains("second.png"),
+        "second path became a user request"
+    );
+    assert_eq!(&args[1..5], ["-i", "first.png", "second.png", "--"]);
+}
+
+#[test]
+fn control_explicit_end_of_image_list_keeps_both_paths() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "Photos", &l.web);
+    l.run(
+        &["2", "resume", SID1, "-i", "first.png", "second.png", "--"],
+        0,
+    );
+    let args = l.argv("2");
+    assert!(!args.last().unwrap().contains("second.png"));
+    assert_eq!(&args[1..5], ["-i", "first.png", "second.png", "--"]);
+}
+
+#[test]
+fn control_explicit_chat_id_wins_over_a_later_batch_run() {
+    let l = Lab::new();
+    l.log(1, SID1, "Interactive chat", &l.web);
+    let mut job = meta(SID2, &l.web);
+    job["payload"]["source"] = json!("exec");
+    fs::write(l.rollout(1, SID2), records(&[job, user("Batch run")])).unwrap();
+    l.run(&["resume", SID1], 0);
+    assert_eq!(&l.argv("1")[2], SID1);
+}
+
+#[test]
+fn exec_only_folder_requires_opt_in_or_an_explicit_lookup() {
+    let l = Lab::new();
+    let job = l.log(1, SID1, "Build", &l.web);
+    let mut meta = meta(SID1, &l.web);
+    meta["payload"]["source"] = json!("exec");
+    fs::write(job, records(&[meta, user("Build")])).unwrap();
+    l.run(&["resume", "--last"], 2);
+    assert!(l.activity("probes").is_empty());
+    for key in [SID1, "Build"] {
+        l.run(&["resume", key], 0);
+        assert_eq!(&l.argv("1")[1..], ["resume", SID1]);
+    }
+    l.run(
+        &["resume", "--include-non-interactive", "--last", "follow-up"],
+        0,
+    );
+    assert_eq!(&l.argv("1")[1..], ["resume", SID1, "follow-up"]);
+}
+
+#[test]
+fn a_missing_image_path_does_not_swallow_a_picker_flag_or_separator() {
+    let l = Lab::new();
+    l.log(1, SID1, "Example", &l.web);
+    for next in ["--last", "--", "-i"] {
+        assert!(
+            l.run(&["resume", SID1, "-i", next], 2)
+                .contains("Missing value")
+        );
+    }
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+}

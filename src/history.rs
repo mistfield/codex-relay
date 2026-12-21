@@ -1,13 +1,15 @@
-//! Private per-launch snapshots of user-visible dialogue. Process state, tool
-//! output and internal instructions do not belong in the new chat.
+//! Private per-launch snapshots of user-visible dialogue and execution status.
+//! Never include command text, tool output or internal instructions.
+mod boundary;
 mod messages;
 mod render;
 
 use crate::{
-    App, runtime,
+    App, operations, runtime,
     sessions::{self, Conversation},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use boundary::{Boundary, Saved};
 use messages::Messages;
 pub(crate) use messages::user_input;
 use regex::Regex;
@@ -15,6 +17,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     fs,
+    hash::{DefaultHasher, Hasher},
     io::Read,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -51,12 +54,14 @@ struct Parent {
     end_byte_offset: Option<u64>,
 }
 struct Document {
+    boundary: Boundary,
     path: PathBuf,
     metadata: fs::Metadata,
     turns: Vec<Turn>,
+    images: messages::Images,
     parent: Option<Parent>,
     skipped: usize,
-    unfinished: usize,
+    work: operations::Summary,
 }
 
 fn synthetic(text: &str) -> bool {
@@ -164,31 +169,55 @@ fn saved_note(parent: &Parent, destination: &Path, cwd: &Path) -> Option<PathBuf
         .then(|| path.to_owned())
 }
 
-fn parse(item: &Conversation, folder: &Path, end_byte_offset: Option<u64>) -> Result<Document> {
+// None means the recorded prefix changed. Fall back to the frozen note.
+fn parse(
+    item: &Conversation,
+    folder: &Path,
+    fork_end: Option<u64>,
+    frozen: Option<(&Boundary, &Path)>,
+) -> Result<Option<Document>> {
     let log = sessions::open_log(&item.path)?;
     let metadata = log.get_ref().metadata()?;
-    if let Some(end) = end_byte_offset {
+    let end = frozen.map_or_else(|| fork_end.unwrap_or(metadata.len()), |(b, _)| b.end);
+    if frozen.is_some() && (end > metadata.len() || fork_end.is_some_and(|n| n != end)) {
+        return Ok(None);
+    }
+    if let Some(end) = fork_end {
         let mut last = [0];
         if log.get_ref().read_at(&mut last, end - 1)? != 1 || last[0] != b'\n' {
+            if frozen.is_some() {
+                return Ok(None);
+            }
             invalid!("The original conversation no longer matches the fork boundary.")
         }
     }
-    let mut file = log.take(end_byte_offset.unwrap_or(u64::MAX));
+    // Read one stable prefix even when the client is still flushing events.
+    let mut file = log.take(end);
     let Some((id, cwd, meta)) = sessions::metadata(&mut file, false) else {
+        if frozen.is_some() {
+            return Ok(None);
+        }
         invalid!("Cannot identify the source conversation.")
     };
     if id != item.id || cwd != item.cwd || !sessions::matches_file(&item.path, &id) {
         invalid!("The conversation changed. Reopen the conversation picker.")
     }
     let mut buf = vec![];
-    let mut messages = Messages::new(folder, &id);
+    let mut messages = Messages::new(folder, &id, frozen.map(|(_, path)| path));
+    // A changed prefix or an incompatible hasher after an upgrade is a cache
+    // miss. The original private Markdown is still authoritative.
+    let mut revision = DefaultHasher::new();
+    revision.write(&serde_json::to_vec(&meta)?);
     let mut skipped = 0;
-    let mut calls = HashSet::new();
+    let mut work = operations::Operations::default();
     loop {
         runtime::check()?;
-        if sessions::line(&mut file, &mut buf, sessions::RECORD_LIMIT)? == 0 {
+        let n = sessions::line(&mut file, &mut buf, sessions::RECORD_LIMIT)?;
+        if n == 0 {
             break;
         }
+        revision.write_u64(n as u64);
+        revision.write(&buf);
         let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
             skipped += 1;
             continue;
@@ -198,34 +227,49 @@ fn parse(item: &Conversation, folder: &Path, end_byte_offset: Option<u64>) -> Re
             if !sessions::read_meta(&mut line, false)
                 .is_some_and(|(key, path, _)| key == id && path == cwd)
             {
+                if frozen.is_some() {
+                    return Ok(None);
+                }
                 invalid!("The conversation changed during the read.")
             }
         }
-        if record["type"] == "response_item"
-            && let Some(key) = record["payload"]["call_id"].as_str()
-        {
-            match record["payload"]["type"].as_str() {
-                Some("custom_tool_call" | "function_call") => {
-                    calls.insert(key.to_owned());
-                }
-                Some("custom_tool_call_output" | "function_call_output") => {
-                    calls.remove(key);
-                }
-                _ => {}
-            }
-        }
+        work.observe(&record);
         messages.add(&record)?;
     }
-    let mut turns = messages.finish()?;
+    let revision = revision.finish();
+    if frozen.is_some_and(|(b, _)| b.revision != revision || file.limit() != 0) {
+        return Ok(None);
+    }
+    // Native forks have a strict end. A Relay handoff can still learn the
+    // outcome of commands in its prefix, but never inherit a later turn.
+    if fork_end.is_none() && end < metadata.len() && work.active() {
+        let mut tail = file.into_inner().take(metadata.len() - end);
+        while work.active() && sessions::line(&mut tail, &mut buf, sessions::RECORD_LIMIT)? > 0 {
+            runtime::check()?;
+            let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
+                continue;
+            };
+            if record["type"] == "session_meta"
+                || record["payload"]["type"] == "task_started"
+                || user_input(&record).is_some()
+            {
+                break;
+            }
+            work.observe_completion(&record);
+        }
+    }
+    let (mut turns, images) = messages.finish()?;
     let parent = parent_of(&meta, &mut turns)?;
-    Ok(Document {
+    Ok(Some(Document {
+        boundary: Boundary { id, end, revision },
         path: item.path.clone(),
         metadata,
         turns,
+        images,
         parent,
         skipped,
-        unfinished: calls.len(),
-    })
+        work: work.summary(),
+    }))
 }
 
 // A quota check can need the actual number of parts before a destination
@@ -236,6 +280,7 @@ pub struct Snapshot<'a> {
     parts: usize,
     inherited: Option<PathBuf>,
     sources: Vec<(PathBuf, fs::Metadata)>,
+    verify_work: bool,
 }
 
 pub fn prepare<'a>(
@@ -259,10 +304,17 @@ pub fn prepare<'a>(
     let catalog = app.catalog()?;
     let mut current = item.clone();
     let mut end_byte_offset = None;
+    let mut saved: Option<Saved> = None;
     let mut warning = String::new();
     loop {
         seen.insert(current.id.clone());
-        let mut doc = parse(&current, folder.path(), end_byte_offset)?;
+        let frozen = saved.as_ref().and_then(|s| s.source(&current.id));
+        let Some(mut doc) = parse(&current, folder.path(), end_byte_offset, frozen)? else {
+            let prior = saved.context("Missing saved conversation")?;
+            chain.truncate(prior.depth);
+            inherited = Some(prior.note);
+            break;
+        };
         let link = doc.parent.take();
         chain.push(doc);
         let Some(link) = link else { break };
@@ -270,27 +322,43 @@ pub fn prepare<'a>(
             warning = "В ссылках на предыдущие сессии найден цикл. Каждая сессия включена только один раз.\n\n".into();
             break;
         }
-        let Some(older) = sessions::list(&catalog, Some(&item.cwd), Some(&link.id))
-            .into_iter()
-            .find(|r| r.cwd == item.cwd)
-        else {
-            inherited = saved_note(&link, folder.path(), &item.cwd);
-            warning = if let Some(path) = &inherited {
-                format!(
-                    "Сначала прочитай предыдущую часть истории из сохранённого снимка {}. Если он разбит на части, прочитай их все.\n\n",
-                    path.display()
-                )
+        // Use the newest snapshot covering this ancestor, including its own
+        // image copies. It can survive removal of older snapshots in the chain.
+        if !saved.as_ref().is_some_and(|s| s.source(&link.id).is_some()) {
+            saved = saved_note(&link, folder.path(), &item.cwd)
+                .map(|path| Saved::open(path, &link, chain.len()));
+        }
+        let unavailable = link.snapshot.as_ref().is_some_and(|p| p.is_absolute())
+            && saved.as_ref().and_then(|s| s.source(&link.id)).is_none();
+        let older = (!unavailable)
+            .then(|| {
+                sessions::list(&catalog, Some(&item.cwd), Some(&link.id))
+                    .into_iter()
+                    .find(|r| r.cwd == item.cwd)
+            })
+            .flatten();
+        let Some(older) = older else {
+            if let Some(prior) = saved {
+                chain.truncate(prior.depth);
+                inherited = Some(prior.note);
             } else {
-                format!(
+                warning = format!(
                     "Предыдущая сессия {} недоступна в этом проекте. История неполная. Если задача неясна, запроси уточнение.\n\n",
                     link.id
-                )
-            };
+                );
+            }
             break;
         };
         end_byte_offset = link.end_byte_offset;
         current = older;
     }
+    if let Some(path) = &inherited {
+        warning = format!(
+            "Сначала прочитай предыдущую часть истории из сохранённого снимка {}. Если он разбит на части, прочитай их все.\n\n",
+            path.display()
+        );
+    }
+    boundary::save(folder.path(), &chain)?;
     let mut header = format!(
         "# История разговора {}\n\nРабочая папка — {}\n\n",
         item.id,
@@ -300,11 +368,26 @@ pub fn prepare<'a>(
     let mut sources = vec![];
     let mut skipped = 0;
     let mut unfinished = 0;
+    let mut pending_ops = 0;
+    let mut succeeded = 0;
+    let mut failed = 0;
+    let mut unknown = 0;
+    let mut references = vec![];
     for doc in chain.into_iter().rev() {
+        for (file, path) in doc.images {
+            file.persist(path)?;
+        }
         header += &format!("- {}\n", doc.path.display());
         sources.push((doc.path, doc.metadata));
         skipped += doc.skipped;
-        unfinished += doc.unfinished;
+        unfinished += doc.work.unanswered;
+        pending_ops += doc.work.pending;
+        succeeded += doc.work.succeeded;
+        failed += doc.work.failed;
+        unknown += doc.work.unknown;
+        for id in doc.work.ids {
+            references.push(format!("журнал №{}, process_id {id}", sources.len()));
+        }
         turns.extend(doc.turns);
     }
     header.push('\n');
@@ -317,6 +400,26 @@ pub fn prepare<'a>(
     if unfinished > 0 {
         header += &format!(
             "Вызовов инструментов без записанного результата — {unfinished}. Проверь, завершились ли операции, прежде чем их повторять.\n\n"
+        );
+    }
+    if pending_ops > 0 {
+        header += &format!("Операции без подтверждённого завершения — {pending_ops}.\n");
+        // Only numeric log references. Never put arguments, output or tool
+        // call IDs in either the prompt or the transcript.
+        let start = references.len().saturating_sub(16);
+        for reference in &references[start..] {
+            header += &format!("- {reference}\n");
+        }
+        header += "Номера относятся только к журналам Codex. Проверь процессы и выходные файлы перед повторным запуском.\n\n";
+    }
+    if succeeded + failed > 0 {
+        header += &format!(
+            "Команды после достижения лимита завершились успешно — {succeeded}, с ошибкой — {failed}.\n\n"
+        );
+    }
+    if unknown > 0 {
+        header += &format!(
+            "Команд с неизвестным результатом после завершения — {unknown}. Проверь выходные файлы.\n\n"
         );
     }
     if !has_new_request && warning.is_empty() && !turns.iter().any(|t| t.role == Role::User) {
@@ -334,6 +437,7 @@ pub fn prepare<'a>(
         parts,
         inherited,
         sources,
+        verify_work: pending_ops + unfinished + failed + unknown > 0,
     })
 }
 
@@ -369,6 +473,7 @@ impl Snapshot<'_> {
             item,
             folder,
             parts,
+            verify_work,
             ..
         } = self;
         let path = folder.path().join("conversation.md");
@@ -388,6 +493,9 @@ impl Snapshot<'_> {
         message += " Если вывод обрезан, дочитай пропущенное.";
         if interrupted {
             message += " Предыдущая сессия прервалась из-за лимита.";
+        }
+        if verify_work {
+            message += " В истории есть операции без подтверждённого успеха. Проверь их состояние и выходные файлы перед повторным запуском. Не дублируй работающие процессы.";
         }
         if let Some(part) = suggest_part {
             message += &format!(

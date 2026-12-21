@@ -207,6 +207,34 @@ fn pipe_has_no_email_color_or_error_details() {
     }
 }
 #[test]
+fn a_large_profile_list_is_probed_once_per_row_and_rendered_in_order() {
+    let l = Lab::new();
+    for id in 4..=18 {
+        fs::create_dir(l.profile(id)).unwrap();
+    }
+    l.put("probe-11", "five");
+    l.put("probe-15", "weekly");
+    l.lock("18", json!({}));
+    let out = run(l.cmd(&["acc", "ls"]).env("PROBE_DELAY", "0.07"), 0);
+    let rows: Vec<_> = out.lines().skip(1).collect();
+    let mut probed: Vec<_> = l
+        .activity("probes")
+        .iter()
+        .map(|s| s.parse::<u8>().unwrap())
+        .collect();
+    probed.sort_unstable();
+    assert_eq!(probed, (1..=18).collect::<Vec<_>>());
+    assert_eq!(rows.len(), 18);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.split_whitespace().next().unwrap(), (i + 1).to_string());
+    }
+    assert!(rows[10].contains("5H LIMIT") && rows[14].contains("WEEK LIMIT"));
+    assert!(rows[17].contains("BUSY"));
+    assert_eq!(out.matches("READY").count(), 15);
+    assert!(l.activity("launches").is_empty());
+}
+
+#[test]
 fn manual_profile_is_not_substituted() {
     let l = Lab::new();
     l.lock("2", json!({}));

@@ -19,20 +19,31 @@ use std::{
 };
 
 pub type Busy = HashMap<String, String>;
-pub struct Lease(PathBuf);
+pub struct Lease {
+    path: PathBuf,
+    auto_no_sleep: bool,
+}
 impl Lease {
-    pub fn new(locks: &Path) -> Self {
-        Self(locks.join(format!("{}.json", process::id())))
+    pub fn new(locks: &Path, auto_no_sleep: bool) -> Self {
+        Self {
+            path: locks.join(format!("{}.json", process::id())),
+            auto_no_sleep,
+        }
     }
     pub fn publish(&self, mut data: Value) -> Result<()> {
         data["pid"] = json!(process::id());
         data["updated_at"] = json!(now());
-        runtime::write_private(&self.0, serde_json::to_vec(&data)?)
+        // A waiting handoff retains its protection. A new window still
+        // waiting for its first profile has never acquired it.
+        let active =
+            data["account"].as_str().is_some_and(|s| !s.is_empty()) || data["power_active"] == true;
+        data["power_active"] = json!(self.auto_no_sleep && active);
+        runtime::write_private(&self.path, serde_json::to_vec(&data)?)
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = runtime::remove(&self.0);
+        let _ = runtime::remove(&self.path);
     }
 }
 
@@ -51,7 +62,7 @@ pub struct Entry {
     pub preferred: String,
     pub long_history: bool,
     pub reserved: String,
-    pub power: bool,
+    pub power: Option<bool>,
     pub rollout: PathBuf,
 }
 fn read_entry(path: &Path) -> Option<Entry> {
@@ -84,7 +95,8 @@ fn read_entry(path: &Path) -> Option<Entry> {
         preferred: s("preferred_account"),
         long_history: data["long_history"] == true,
         reserved: s("reserved_account"),
-        power: data["power_active"] == true,
+        // Active clients before 1.3.3 did not publish this field.
+        power: data["power_active"].as_bool(),
         rollout: s("rollout_path").into(),
     })
 }

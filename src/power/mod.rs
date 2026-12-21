@@ -207,12 +207,26 @@ fn stop_daemon(locks: &Path, marker: &str) -> Result<()> {
     Ok(())
 }
 
+fn legacy_client(entry: &activity::Entry) -> bool {
+    entry.power.is_none() && entry.operation.is_empty() && !entry.account.is_empty()
+}
+
 fn mark(locks: &Path, marker: &str, previous: bool) -> Result<()> {
-    let text = if marker == MANUAL {
+    let mut text = String::from(if marker == MANUAL {
         "manual\n"
     } else {
         "auto\n"
-    };
+    });
+    if marker == AUTO {
+        // We just found sleep enabled and acquired protection under the
+        // power lock. Already running 1.3.2 clients had finished startup
+        // without it. Remember those PIDs for the last new tab to exit.
+        for entry in activity::entries(locks, false) {
+            if legacy_client(&entry) && entry.updated > 0. {
+                text += &format!("passive={}\n", entry.pid);
+            }
+        }
+    }
     if let Err(e) = runtime::write_private(&locks.join(marker), text) {
         if !previous && !toggle(false, false) {
             eprintln!("Sleep protection is still active. Run codex nosleep off.");
@@ -243,16 +257,22 @@ fn can_prompt() -> bool {
 }
 pub struct Session<'a> {
     locks: &'a Path,
-    started: bool,
     assertion: Option<Helper>,
 }
 impl<'a> Session<'a> {
-    pub fn new(locks: &'a Path) -> Self {
-        Self {
-            locks,
-            started: false,
-            assertion: None,
+    pub fn join(locks: &'a Path, auto: bool) -> Option<Self> {
+        // Older Relay waits for every active tab, even one that opted out.
+        // In that mixed-version case take responsibility for cleanup only.
+        if !auto
+            && !(locks.join(AUTO).exists()
+                && activity::entries(locks, false).iter().any(legacy_client))
+        {
+            return None;
         }
+        Some(Self {
+            locks,
+            assertion: None,
+        })
     }
     fn enable(&self, hud: &mut Status) -> Result<()> {
         // An earlier observation can be stale after waiting for an account.
@@ -271,7 +291,6 @@ impl<'a> Session<'a> {
         ensure_daemon(self.locks, LID)
     }
     pub fn start(&mut self, hud: &mut Status) {
-        self.started = true;
         if !simulated() {
             let mut cmd = Command::new("/usr/bin/caffeinate");
             cmd.args(["-i", "-w", &process::id().to_string()]);
@@ -287,10 +306,17 @@ impl<'a> Session<'a> {
         if self.locks.join(MANUAL).exists() || !self.locks.join(AUTO).exists() {
             return Ok(());
         }
-        if activity::entries(self.locks, false)
-            .iter()
-            .any(|e| e.operation.is_empty() && (!e.account.is_empty() || e.power))
-        {
+        let marker = runtime::read_small(&self.locks.join(AUTO), 16 * 1024).unwrap_or_default();
+        let marker = String::from_utf8_lossy(&marker);
+        if activity::entries(self.locks, false).iter().any(|e| {
+            e.operation.is_empty()
+                && e.power.unwrap_or_else(|| {
+                    !e.account.is_empty()
+                        && !marker
+                            .lines()
+                            .any(|line| line == format!("passive={}", e.pid))
+                })
+        }) {
             return Ok(());
         }
         restore(self.locks, can_prompt())
@@ -299,9 +325,7 @@ impl<'a> Session<'a> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         drop(self.assertion.take());
-        if self.started
-            && let Err(err) = self.finish()
-        {
+        if let Err(err) = self.finish() {
             eprintln!("{}", ui::clean(&format!("{err:#}")));
         }
     }

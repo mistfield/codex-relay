@@ -374,7 +374,7 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         }
     }
     let active = external()?;
-    let lease = Lease::new(&app.locks);
+    let lease = Lease::new(&app.locks, false);
     {
         let _lock = runtime::mutex(&app.locks, ".select.lock")?;
         runtime::check()?;

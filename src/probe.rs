@@ -367,6 +367,9 @@ fn cache(app: &App, inventory: &Inventory, rows: &[Row]) -> Result<()> {
     runtime::write_private(&app.base.join(".relay-cache/profiles.json"), bytes)
 }
 
+// Bound the number of local stdio clients even with a large profile list.
+const MAX_PARALLEL_CHECKS: usize = 6;
+
 /// Keep terminal I/O on the caller's thread. The worker pool only sends complete rows.
 pub fn refresh(
     binary: &Path,
@@ -383,7 +386,7 @@ pub fn refresh(
         .collect();
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
-        for _ in 0..jobs.len().min(3) {
+        for _ in 0..jobs.len().min(MAX_PARALLEL_CHECKS) {
             let (jobs, cursor, tx) = (&jobs, &cursor, tx.clone());
             scope.spawn(move || {
                 while !cancelled(cancel) {
