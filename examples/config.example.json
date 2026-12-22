@@ -5,6 +5,7 @@
   },
   "auto_no_sleep": false,
   "english_titles": false,
+  "exclude_default": false,
   "share_config": false,
   "share_history": false
 }

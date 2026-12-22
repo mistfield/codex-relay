@@ -12,6 +12,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "cli/bindings.rs"]
+mod bindings;
 #[path = "cli/continuity.rs"]
 mod continuity;
 #[path = "cli/drain.rs"]

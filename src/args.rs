@@ -15,6 +15,7 @@ pub struct Local {
     pub base: PathBuf,
     pub folder: PathBuf,
     pub pin: String,
+    pub bound: bool,
     pub explicit: bool,
 }
 impl Local {
@@ -24,18 +25,23 @@ impl Local {
             base: home().join(".codex-accounts"),
             folder: cwd.clone(),
             pin: String::new(),
+            bound: false,
             explicit: false,
         };
         // Old shell integrations supplied these flags before the separator.
         if matches!(
             args.first().map(String::as_str),
-            Some("--" | "--account" | "--project-label" | "--accounts-dir" | "--cwd")
+            Some("--" | "--account" | "--bound" | "--project-label" | "--accounts-dir" | "--cwd")
         ) && let Some(end) = args.iter().position(|a| a == "--")
         {
             let (pairs, rest) = args[..end].as_chunks::<2>();
             for pair in pairs {
                 match pair[0].as_str() {
-                    "--account" => local.pin = pair[1].clone(),
+                    "--account" if !local.bound => local.pin = pair[1].clone(),
+                    "--bound" if local.pin.is_empty() && !pair[1].is_empty() => {
+                        local.bound = true;
+                        local.pin = pair[1].clone();
+                    }
                     "--cwd" => {
                         local.folder = resolve(Path::new(&pair[1]), &cwd);
                         local.explicit = true;
@@ -151,6 +157,7 @@ pub struct Client {
     effort_flags: Vec<std::ops::Range<usize>>,
     pub image_flags: Vec<String>,
     pub requests: Vec<String>,
+    exec_args: Vec<usize>,
     unsupported: Vec<String>,
     command_index: Option<usize>,
     identity_index: Option<usize>,
@@ -286,12 +293,27 @@ impl Client {
                 c.identity_index = values.next();
             }
             c.requests = values.map(|i| c.argv[i].clone()).collect();
+        } else if c.command == "exec" {
+            c.exec_args = positional;
         } else if c.command.is_empty() && positional.len() == 1 {
             // A brand new CLI chat can run out of quota before logging its
             // very first positional prompt, just like a native resume.
             c.requests.push(c.argv[positional[0]].clone());
         }
         Ok(c)
+    }
+    pub fn bound_session(&self) -> Result<Option<&str>> {
+        match self.exec_args.as_slice() {
+            [input] if self.argv[*input] == "-" => Ok(None),
+            [sub, id, input]
+                if self.argv[*sub] == "resume"
+                    && is_id(&self.argv[*id])
+                    && self.argv[*input] == "-" =>
+            {
+                Ok(Some(&self.argv[*id]))
+            }
+            _ => invalid!("A bound turn needs exec - or exec resume <UUID> -."),
+        }
     }
     pub fn has_any(&self, keys: &[&str]) -> bool {
         keys.iter().any(|k| self.keys.contains(*k))

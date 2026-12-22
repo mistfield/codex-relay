@@ -554,7 +554,8 @@ impl View {
 fn live(app: &App, rows: &[Row], external: &activity::Busy) -> Availability {
     let entries = activity::entries(&app.locks, false);
     let catalog: Vec<_> = rows.iter().map(|r| r.profile.clone()).collect();
-    let occupancy = activity::occupancy(app, &catalog, &entries, external);
+    let mut occupancy = activity::occupancy(app, &catalog, &entries, external);
+    let _ = crate::bindings::protect(app, &mut occupancy.0, None);
     activity::available(
         rows,
         occupancy,

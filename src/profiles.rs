@@ -110,6 +110,11 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 impl App {
     pub fn resolve(&self, word: &str) -> Result<Profile> {
         if matches!(word, "" | "1" | "default") {
+            if self.config.exclude_default {
+                invalid!(
+                    "Account 1 is excluded from Relay. Choose another profile with codex acc ls."
+                )
+            }
             return Ok(Profile {
                 name: "1".into(),
                 dir: home().join(".codex"),
@@ -138,10 +143,12 @@ impl App {
         })
     }
     pub fn catalog(&self) -> Result<Vec<Profile>> {
-        let first = self.resolve("1")?;
         let mut list = Vec::new();
-        if !first.dir.is_symlink() {
-            list.push(first);
+        if !self.config.exclude_default {
+            let first = self.resolve("1")?;
+            if !first.dir.is_symlink() {
+                list.push(first);
+            }
         }
         let files = match fs::read_dir(&self.base) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(list),
@@ -199,6 +206,9 @@ or Enter to exit. Project shortcuts live in ~/.config/codex-relay/config.json.
 
 Accounts
   codex acc ls             Show limits and open windows
+  codex acc bind           Reserve an account for exec in this folder
+  codex acc unbind         Release this folder's idle reservation
+  codex acc bindings       List reserved folders and accounts as JSON
   codex acc add <name>     Create a profile and sign in via Chrome Incognito
   codex acc login <name>   Sign in to an existing profile
   codex acc rm <name>      Archive an idle profile and its history
@@ -263,6 +273,9 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     let mut rest = &args[1..];
+    if matches!(action, "bind" | "unbind" | "bindings") {
+        return crate::bindings::manage(app, action, rest);
+    }
     if action == "ls" {
         if matches!(rest.first().map(String::as_str), Some("--accounts-dir")) && rest.len() >= 2 {
             app.base = runtime::resolve(Path::new(&rest[1]), &std::env::current_dir()?);
@@ -356,10 +369,9 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
             invalid!("Account '{name}' not found.")
         }
         let locks = activity::entries(&app.locks, false);
-        if activity::occupancy(app, std::slice::from_ref(&p), &locks, active)
-            .0
-            .contains_key(name)
-        {
+        let (mut busy, _) = activity::occupancy(app, std::slice::from_ref(&p), &locks, active);
+        crate::bindings::protect(app, &mut busy, None)?;
+        if busy.contains_key(name) {
             invalid!("Account {name} is busy. Close its window first.")
         }
         Ok(())

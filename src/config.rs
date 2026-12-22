@@ -59,6 +59,7 @@ pub fn name(word: &str) -> bool {
 pub struct Settings {
     pub projects: BTreeMap<String, PathBuf>,
     pub auto_no_sleep: bool,
+    pub exclude_default: bool,
     pub share_config: bool,
     pub share_history: bool,
     pub english_titles: bool,

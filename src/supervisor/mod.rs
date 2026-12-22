@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
     env,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::Path,
     process::Command,
     thread,
@@ -28,6 +28,7 @@ use watch::Watch;
 
 struct ClientExit {
     code: i32,
+    unfinished: bool,
     limit: Option<Conversation>,
     missing_request: bool,
     choice: Option<model::Choice>,
@@ -150,7 +151,12 @@ impl Launch<'_> {
                 break;
             }
             if watching {
-                match watch.poll(finished) {
+                let observation = if self.native && self.source.is_some_and(|s| s.non_interactive) {
+                    watch.read(finished)
+                } else {
+                    watch.poll(finished)
+                };
+                match observation {
                     Ok(events) => {
                         Drain::update(&mut drain, &watch, &events, hud, &self.profile.name);
                         if let Some(wait) = &mut drain {
@@ -209,6 +215,7 @@ impl Launch<'_> {
         let missing_request = !watch.saw_user && !watch.switched;
         Ok(ClientExit {
             code,
+            unfinished: watch.work.active(),
             limit: if hit { watch.tracked } else { None },
             missing_request,
             choice: watch.choice,
@@ -231,6 +238,8 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         .or_else(|| cli.cd.clone())
         .unwrap_or(local.folder);
     let mut pin = local.pin;
+    let bound = local.bound;
+    let exec_id = if bound { cli.bound_session()? } else { None };
     if let Some(owner) = &source
         && !app.config.share_history
     {
@@ -272,9 +281,10 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         let preferred = source.as_ref().map_or("", |r| r.account.as_str());
         let request = Request {
             cwd: &cwd,
+            bound,
             pin: if started { "" } else { &pin },
             preferred: if started { "" } else { preferred },
-            source: source.as_ref().map(|r| r.id.as_str()),
+            source: source.as_ref().map(|r| r.id.as_str()).or(exec_id),
             exhausted: &exhausted,
             continuing: started,
         };
@@ -300,6 +310,23 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         }
         let profile = &chosen.profile;
         let name = profile.name.as_str();
+        let batch = exec_id.and_then(|id| crate::bindings::session(profile, &cwd, id));
+        if bound {
+            if exec_id.is_some() && batch.is_none() {
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    serde_json::json!({"type":"relay.session_missing"})
+                )?;
+                return Ok(1);
+            }
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({"type":"relay.ready","account":name})
+            )?;
+            io::stdout().flush()?;
+        }
         // A profile can hit its limit before it records a prompt. Show the
         // actual switch even when the history still comes from an earlier chat.
         let from = previous.as_deref().unwrap_or(preferred);
@@ -354,8 +381,8 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             lease: &lease,
             profile,
             cwd: &cwd,
-            source: source.as_ref(),
-            native,
+            source: source.as_ref().or(batch.as_ref()),
+            native: native || batch.is_some(),
         };
         let mut argv = cli.with_defaults(argv, &app.config);
         if let Some(choice) = &choice {
@@ -366,6 +393,23 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         let Some(saved) = result.limit else {
             return Ok(result.code);
         };
+        if bound {
+            // The caller owns stdin and the response schema. Never turn
+            // a failed batch job into an interactive prompt or replay it.
+            if !result.unfinished
+                && result.code != 0
+                && exec_id.is_none_or(|id| id == saved.id)
+                && crate::bindings::session(profile, &cwd, &saved.id).is_some()
+            {
+                crate::bindings::client_limit(app, &cwd, name)?;
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    serde_json::json!({"type":"relay.usage_limit","thread_id":saved.id})
+                )?;
+            }
+            return Ok(result.code);
+        }
         if let Some(current) = result.choice.filter(|_| use_choice) {
             choice = Some(current);
             live = true;

@@ -23,6 +23,7 @@ use std::{
 
 pub struct Request<'a> {
     pub cwd: &'a Path,
+    pub bound: bool,
     pub pin: &'a str,
     pub preferred: &'a str,
     pub source: Option<&'a str>,
@@ -249,6 +250,7 @@ pub fn choose(
         long_history: false,
     };
     let mut check_history = Some(history_is_long);
+    let owner = req.bound.then_some((req.cwd, req.pin));
     let mut approved = req.continuing;
     let mut queued = now();
     let mut retries = 0;
@@ -270,13 +272,14 @@ pub fn choose(
             let before = activity::entries(&app.locks, false);
             check_open(&req, &before)?;
             let mut omit = excluded.clone();
-            let live = activity::outside(app, &catalog, false)?;
-            let (busy, _) = activity::occupancy(app, &catalog, &before, &live);
+            let live = activity::outside(app, &catalog, req.bound)?;
+            let (mut busy, _) = activity::occupancy(app, &catalog, &before, &live);
+            crate::bindings::protect(app, &mut busy, owner)?;
             omit.extend(busy.into_keys());
-            let earlier = !activity::ahead(&before, queued).is_empty();
+            let earlier = !req.bound && !activity::ahead(&before, queued).is_empty();
             let rows = inspect(app, &catalog, &inventory, preference, omit, earlier);
             runtime::check()?;
-            let external = activity::outside(app, &catalog, false)?;
+            let external = activity::outside(app, &catalog, req.bound)?;
             Ok((rows, external))
         })?;
         let state = loop {
@@ -292,8 +295,15 @@ pub fn choose(
             }
             let entries = activity::entries(&app.locks, true);
             check_open(&req, &entries)?;
-            let ahead = activity::ahead(&entries, queued);
-            let occupancy = activity::occupancy(app, &catalog, &entries, &external);
+            // An existing binding was already reserved after earlier
+            // windows. Later waiters cannot reserve it a second time.
+            let ahead = if req.bound {
+                vec![]
+            } else {
+                activity::ahead(&entries, queued)
+            };
+            let mut occupancy = activity::occupancy(app, &catalog, &entries, &external);
+            crate::bindings::protect(app, &mut occupancy.0, owner)?;
             let live = activity::available(&rows, occupancy, &ahead, &excluded, preference);
             let eligible = |name: &str| req.pin.is_empty() || name == req.pin;
             if let Some(name) = live.ready.first() {

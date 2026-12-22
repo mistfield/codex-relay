@@ -30,6 +30,38 @@ fn config_is_home_scoped_and_explicit_flags_win() {
     }
 }
 #[test]
+fn excluded_default_is_never_probed_selected_or_used_for_admin() {
+    let l = Lab::new();
+    l.run(&["acc", "ls"], 0);
+    fs::remove_file(l.home.join("probes")).unwrap();
+    l.settings(json!({"exclude_default":true}));
+    let table = l.run(&["acc", "ls"], 0);
+    let ids: Vec<_> = table
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split_whitespace().next())
+        .collect();
+    assert_eq!(ids, ["2", "3"]);
+    let mut legacy = l.command(RELAY);
+    assert!(run(legacy.args(["--account", "1", "--"]), 2).contains("excluded from Relay"));
+    for args in [
+        &["1"][..],
+        &["default"],
+        &["acc", "login", "1"],
+        &["logout"],
+    ] {
+        assert!(l.run(args, 2).contains("excluded from Relay"));
+    }
+    l.run(&[], 0);
+    assert!(!l.activity("probes").iter().any(|id| id == "1"));
+    assert!(!l.home.join("args-1").exists());
+    assert!(l.home.join("args-2").exists() || l.home.join("args-3").exists());
+    l.run(&["2", "login", "status"], 0);
+    assert_eq!(&l.argv("2")[1..], ["login", "status"]);
+    l.run(&["--version"], 0);
+}
+
+#[test]
 fn invalid_settings_stop_before_probe() {
     let l = Lab::new();
     for input in ["{", "[]", r#"{"share_history":1}"#, r#"{"sandbox":"true"}"#] {

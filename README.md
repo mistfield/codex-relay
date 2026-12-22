@@ -172,6 +172,16 @@ Explicit `-m` and `-c model_reasoning_effort=low` options take precedence for th
 
 To set effort for one chat’s next resume, create `~/.config/codex-relay/next/<thread-id>.json` containing `{"turn_id":"<last-turn-id>","effort":"low"}`. The file stops applying after the next recorded turn. An open window finishes its current response with the existing settings.
 
+### Reserve an account for a workspace
+
+For a non-interactive client with one directory per conversation, run `codex-relay acc bind` in that directory. When the JSON status is `ready`, save `account` and run `codex-relay --bound "$account" -- exec --json -` with the prompt on stdin. Check `relay.ready` and save the ID from `thread.started`. Before the next turn, run `codex-relay acc bind "$account"`. If the account is unchanged, use `codex-relay --bound "$account" -- exec --json resume "$id" -`.
+
+Busy, unverified and unavailable profiles leave the reservation intact. Automatic transfer requires a confirmed usage limit and `share_history`. Verify the original account in `previous` before creating a new session with that workspace's visible history. The caller owns the transcript and checks any unfinished work. On `relay.usage_limit`, check the binding again. Investigate other failures before resubmitting.
+
+Reservations persist between runs in `~/.codex-accounts/.relay-locks/.workspace-bindings.json`. View them with `codex-relay acc bindings`. Run `codex-relay acc unbind` from the workspace before removing the directory. Releasing a reservation preserves conversations and files.
+
+Record explicit releases in the client journal. On the next request after a release, use `codex-relay acc bind --released "$account"`. With `share_history` disabled, only the original account is eligible. If a reservation disappears unexpectedly, the usual `acc bind "$account"` reports `unbound`. Investigate before continuing.
+
 ## Configuration
 
 To set project shortcuts and enable English chat titles, create `~/.config/codex-relay/config.json`. Replace the example paths with your own.
@@ -194,6 +204,7 @@ All switches in the [example configuration](examples/config.example.json) start 
 | --- | --- |
 | `share_history` | Continue a conversation in a new chat on another profile |
 | `english_titles` | Ask for an English topic on a new chat and name continuations automatically |
+| `exclude_default` | Keep account 1 (`~/.codex`) outside Relay. Other IDs stay the same. Specify a profile for admin commands, e.g. `codex 2 login status` |
 | `share_config` | Link `~/.codex/config.toml` for profiles that have no config of their own |
 | `auto_no_sleep` | Manage sleep protection while Relay is running |
 | `sandbox`, `approval` | Optional defaults for `--sandbox` and `--ask-for-approval` |
