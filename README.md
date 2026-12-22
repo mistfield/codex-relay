@@ -2,7 +2,7 @@
 
 [Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Limits](#read-the-limits-view) · [Configuration](#configuration) · [Update](#update-or-uninstall)
 
-**Codex Relay** is a macOS launcher for [Codex CLI](https://github.com/openai/codex) written in Rust. Run `codex` to start on an available profile, `codex acc ls` to see usage limits and `codex resume` to find a conversation across profiles.
+**Codex Relay** launches [Codex CLI](https://github.com/openai/codex) on macOS. Run `codex` to pick an available profile, `codex acc ls` to check limits or `codex resume` to find a conversation across profiles.
 
 <p>
 <picture>
@@ -17,7 +17,7 @@ If a profile hits a usage limit, Relay can open a **new chat** on another profil
 
 ## Quick start
 
-You need macOS, zsh, Git, [Rust 1.90 or later](https://www.rust-lang.org/tools/install) with Cargo, and the Codex CLI. Rust is only needed to build and update Relay.
+You need macOS, zsh, Git, [Rust 1.90 or later](https://rust-lang.org/tools/install/) with Cargo, and the Codex CLI. Rust is only needed to build and update Relay.
 
 ```sh
 git clone https://github.com/mistfield/codex-relay.git
@@ -77,6 +77,9 @@ The installer copies one binary and the shell function to `~/.local/lib/codex-re
 | Sign in to a profile again | `codex acc login work` |
 | Check sign-in without restarting the server | `codex acc login work status` |
 | Archive an idle profile and its local history | `codex acc rm work` |
+| [Reserve a profile for this folder](#reserve-an-account-for-a-workspace) for `exec` | `codex acc bind` |
+| List reservations as JSON | `codex acc bindings` |
+| Release the idle profile reserved for this folder | `codex acc unbind` |
 | Check sleep protection | `codex nosleep status` |
 | Preview startup, a switch or the queue | `codex --demo start`, `codex --demo` or `codex --demo queue` |
 | Show help or the Relay version | `codex acc help` or `codex --relay-version` |
@@ -116,15 +119,23 @@ The picker reads local history. Relay checks availability only after you choose 
 
 Use `codex --title "Night Train"` to pick a name. After your first message, Relay saves it locally and asks Codex to set `Night Train #1`. A failed native rename leaves the local name available in Relay.
 
+<details>
+<summary><strong>Name new chats in English automatically</strong></summary>
+
 For automatic naming, set `"english_titles": true` in [Configuration](#configuration). Codex gets one hint to name a new interactive chat in English without changing the language of replies. This depends on the model and its title tool. Relay carries a known name to the next profile and increments the number. If the topic is still unknown, the continuation prompt asks Codex to name the chat from its history.
 
 Relay skips the hint if you pass `--profile` or already have `developer_instructions`. When it adds the hint, Relay also passes `--no-daemon`. This selects the embedded mode required for per-chat instructions and avoids a startup warning in Codex CLI 0.179.0.
+
+</details>
 
 ### What happens during a switch
 
 With `share_history` enabled, Relay checks profiles and prepares the transcript as soon as Codex reports a usage limit. In Rio and Kitty the arrow stays visible for at least 0.8 seconds with the default settings. The window title changes from `codex · 2 · web` to `codex · 3 · web` when the new client starts.
 
-**What happens to running commands**
+**A running command can be interrupted.** Relay waits up to five minutes by default for work it can see in the log. After a switch, check the result before repeating a command.
+
+<details>
+<summary><strong>How long does Relay wait for a command?</strong></summary>
 
 When Codex reports a usage limit, Relay gives the client one second to finish writing events. If the log shows a command still running, Relay keeps the client open and its profile reserved for up to five minutes. The window title shows a countdown. Starting a new turn or changing chats in that window cancels the pending switch.
 
@@ -132,7 +143,10 @@ For a long build or render, run `CODEX_RELAY_MAX_DRAIN_SEC=1800 codex` to allow 
 
 Relay can only track work that Codex records. At the deadline Relay closes the old client. If the client exits on its own, the wait ends immediately. Either case can interrupt a command. Relay records known outcomes and unconfirmed work in `conversation.md` and asks the next chat to check before retrying. The summary omits command text and output.
 
-**How Relay chooses a destination for the conversation**
+</details>
+
+<details>
+<summary><strong>Which profile gets the conversation?</strong></summary>
 
 1. Among profiles with at least 25% of the five-hour quota and 5% of the weekly quota left, Relay chooses the earliest five-hour reset.
 2. If none qualify, Relay favors the largest remaining five-hour balance in the 6–24% range. Profiles with less than 5% of the weekly quota left are a fallback.
@@ -140,9 +154,37 @@ Relay can only track work that Codex records. At the deadline Relay closes the o
 
 The same rules apply when `resume` automatically transfers a conversation because its owner is unavailable. Fresh launches, native resumes and explicitly selected profiles such as `codex 2 resume <ID>` keep their usual behavior. The part count measures the transcript the new chat will read and excludes command output.
 
+</details>
+
+<details>
+<summary><strong>What do the startup animation and queue show?</strong></summary>
+
 On a normal launch in Rio or Kitty, Relay starts checking profiles during the 0.76-second intro. It shows the result for 0.8 seconds once the intro and checks finish, even if the hourglass is still turning.
 
 If you join the queue, each waiting window shows the next reset for its own place in line. Relay checks again before launching because another profile may become available sooner. Without a known reset time, the line reads `in queue · waiting for a free account`. Narrow panes show a shorter message.
+
+</details>
+
+<details>
+<summary><strong>What does a continuation share?</strong></summary>
+
+A normal resume opens the original conversation on its own profile with the same ID. With `share_history` enabled, Relay can start a **new chat** on a different available profile if the original profile is busy or unavailable. During a running chat, a switch requires an explicit usage-limit event from Codex. Relay never replays `exec` or `review`.
+
+Relay collects user messages, replies and progress updates from linked sessions in the same working directory. It merges duplicate records of each message and saves available images alongside the transcript. If a previous log is unavailable, Relay checks the linked local snapshot for a matching session ID and working directory. The note flags gaps in the history.
+
+Relay saves each log's ID, byte offset and checksum in `sources-v1.json`. A continuation inherits the conversation as it stood at handoff. Later messages stay in the original thread. Until the next turn begins, Relay can still pick up results for commands already in progress. If the index is missing or the recorded prefix has changed, Relay links to the matching saved transcript. Native Codex forks use the recorded fork point.
+
+On subsequent transfers, Relay uses the image embedded in the message or the saved copy. If both are missing, Relay marks the attachment unavailable. It never substitutes a new file at the old clipboard path.
+
+`codex resume "Fix the build" -i before.png after.png` attaches both files. To add a request, separate the paths from the prompt with `--`, as in `codex resume "Fix the build" -i before.png after.png -- "Compare these screenshots"`.
+
+`conversation.md` holds up to 180,000 bytes. For long conversations, Relay also saves the entire recovered transcript in order in `part-0001.md`, `part-0002.md` and so on, each up to 12,000 bytes. When the transcript exceeds the main file's limit, the overview prioritizes the original request and the latest corrections.
+
+The Russian continuation prompt asks the new chat to read every part, follow the latest instructions and verify the current state of the work. Running processes and tool state do not transfer. The prompt includes a path to the original log for checking missing details.
+
+**Enable this only for profiles allowed to share the project and its history.** The receiving client can read that material and send it to the model.
+
+</details>
 
 ### Read the limits view
 
@@ -166,21 +208,45 @@ Email addresses appear in the accounts tab and details. Piping `codex acc ls` pr
 
 ### Model and reasoning effort
 
-On `codex resume` and when continuing on another profile, Relay restores the model and reasoning effort from the selected chat’s latest recorded turn. Two chats can keep GPT-6.3 Astra Low and Persistent independently. Send a message after using `/model` so Codex records the choice. Relay leaves the shared `config.toml` unchanged.
+Relay restores the model and reasoning effort from the last recorded turn when you resume a chat or switch profiles. After using `/model`, send a message so Codex records your choice. Each chat keeps its own settings. The shared `config.toml` stays unchanged.
+
+<details>
+<summary><strong>Override the model or effort for one chat</strong></summary>
 
 Explicit `-m` and `-c model_reasoning_effort=low` options take precedence for their respective fields when opening a chat. A later in-chat selection applies to subsequent transfers. Codex chooses the initial settings for an explicit config profile or `--ignore-user-config`. Explicit providers and `--oss` keep their original flags.
 
 To set effort for one chat’s next resume, create `~/.config/codex-relay/next/<thread-id>.json` containing `{"turn_id":"<last-turn-id>","effort":"low"}`. The file stops applying after the next recorded turn. An open window finishes its current response with the existing settings.
 
+</details>
+
 ### Reserve an account for a workspace
 
-For a non-interactive client with one directory per conversation, run `codex-relay acc bind` in that directory. When the JSON status is `ready`, save `account` and run `codex-relay --bound "$account" -- exec --json -` with the prompt on stdin. Check `relay.ready` and save the ID from `thread.started`. Before the next turn, run `codex-relay acc bind "$account"`. If the account is unchanged, use `codex-relay --bound "$account" -- exec --json resume "$id" -`.
+A non-interactive client can reserve a profile across `exec` turns. Give each conversation its own folder. A reservation survives client exits and keeps that profile out of normal rotation.
 
-Busy, unverified and unavailable profiles leave the reservation intact. Automatic transfer requires a confirmed usage limit and `share_history`. Verify the original account in `previous` before creating a new session with that workspace's visible history. The caller owns the transcript and checks any unfinished work. On `relay.usage_limit`, check the binding again. Investigate other failures before resubmitting.
+In zsh, use `codex acc bind` to reserve a profile and `codex acc bindings` to list reservations. Before deleting a folder, run `codex acc unbind` inside it. This releases the idle profile and preserves the conversation and files.
 
-Reservations persist between runs in `~/.codex-accounts/.relay-locks/.workspace-bindings.json`. View them with `codex-relay acc bindings`. Run `codex-relay acc unbind` from the workspace before removing the directory. Releasing a reservation preserves conversations and files.
+<details>
+<summary><strong>Start a conversation and resume it from a client</strong></summary>
 
-Record explicit releases in the client journal. On the next request after a release, use `codex-relay acc bind --released "$account"`. With `share_history` disabled, only the original account is eligible. If a reservation disappears unexpectedly, the usual `acc bind "$account"` reports `unbound`. Investigate before continuing.
+In a script, call `codex-relay` directly from the conversation’s folder. Make sure `~/.local/bin` is on your `PATH`. **Check the JSON status after every bind.** The command can exit successfully even when the profile is busy.
+
+1. Run `codex-relay acc bind`. Read the JSON response. Continue only when `status` is `ready` and save `account`.
+2. Run `codex-relay --bound "$account" -- exec --json -` and supply the prompt on stdin. Check for `relay.ready`, then save the thread ID from `thread.started`.
+3. Before the next turn, run `codex-relay acc bind "$account"`. If the same account is ready, use `codex-relay --bound "$account" -- exec --json resume "$id" -`.
+4. If the profile changes, verify that `previous` matches the expected account. Start a new session with only that conversation’s visible history. The client keeps the transcript and checks unfinished work.
+
+</details>
+
+<details>
+<summary><strong>Handle limits and missing reservations</strong></summary>
+
+A busy or unverified profile keeps its reservation. Wait if no profile is available. Automatic transfer requires both a confirmed usage limit and `share_history`. On `relay.usage_limit`, check the binding again. Investigate other errors before resubmitting a request.
+
+Record explicit releases in the client journal. On the next request after a release, use `codex-relay acc bind --released "$account"`. With `share_history` disabled, only the original account is eligible. If a reservation disappears unexpectedly, `acc bind "$account"` reports `unbound`. Check what happened before continuing.
+
+Reservations live in `~/.codex-accounts/.relay-locks/.workspace-bindings.json`.
+
+</details>
 
 ## Configuration
 
@@ -226,27 +292,6 @@ approvals_reviewer = "auto_review"
 If Relay’s `config.json` already sets `sandbox` or `approval`, remove those overrides or set them to `workspace-write` and `on-request` respectively.
 
 <details>
-<summary><strong>What does a continuation share?</strong></summary>
-
-A normal resume opens the original conversation on its own profile with the same ID. With `share_history` enabled, Relay can start a **new chat** on a different available profile if the original profile is busy or unavailable. During a running chat, a switch requires an explicit usage-limit event from Codex. Relay never replays `exec` or `review`.
-
-Relay collects user messages, replies and progress updates from linked sessions in the same working directory. It merges duplicate records of each message and saves available images alongside the transcript. If a previous log is unavailable, Relay checks the linked local snapshot for a matching session ID and working directory. The note flags gaps in the history.
-
-Starting in 1.3.3, Relay saves each log's ID, byte offset and checksum in `sources-v1.json`. A continuation inherits the conversation as it stood at handoff. Later messages stay in the original thread. Until the next turn begins, Relay can still pick up results for commands already in progress. If the index is missing or the recorded prefix has changed, Relay links to the matching saved transcript. Native Codex forks use the recorded fork point.
-
-On subsequent transfers, Relay uses the image embedded in the message or the saved copy. If both are missing, Relay marks the attachment unavailable. It never substitutes a new file at the old clipboard path.
-
-`codex resume "Fix the build" -i before.png after.png` attaches both files. To add a request, separate the paths from the prompt with `--`, as in `codex resume "Fix the build" -i before.png after.png -- "Compare these screenshots"`.
-
-`conversation.md` holds up to 180,000 bytes. For long conversations, Relay also saves the entire recovered transcript in order in `part-0001.md`, `part-0002.md` and so on, each up to 12,000 bytes. When the transcript exceeds the main file's limit, the overview prioritizes the original request and the latest corrections.
-
-The Russian continuation prompt asks the new chat to read every part, follow the latest instructions and verify the current state of the work. Running processes and tool state do not transfer. The prompt includes a path to the original log for checking missing details.
-
-**Enable this only for profiles allowed to share the project and its history.** The receiving client can read that material and send it to the model.
-
-</details>
-
-<details>
 <summary><strong>Sleep protection and manual window placement</strong></summary>
 
 `codex nosleep` enables manual protection, including closed-lid operation. `codex nosleep status` shows the current state. `codex nosleep off` restores normal sleep. A manual setting stays on until you turn it off.
@@ -255,13 +300,16 @@ When Relay enables sleep protection automatically, it tries to restore normal sl
 
 The system-wide `pmset` change may prompt for your macOS password. The display helper uses the built-in panel's brightness controls when macOS makes them available through the private DisplayServices framework.
 
-Arrange windows yourself. Relay leaves their positions and Spaces alone. Upgrading from the previous version removes its window helper link and ignores the old `auto_tile` setting.
+Relay leaves window positions and Spaces alone. The installer removes the legacy window helper link. Relay ignores the old `auto_tile` setting.
 
 </details>
 
 ### Rio and Kitty
 
 The green moon beside `no-sleep active` confirms sleep protection. In Rio, an apricot hourglass marks a profile check or a wait in the queue. Two stars appear when Relay selects a profile or switches to another one. You can keep your terminal palette and Codex theme.
+
+<details>
+<summary><strong>Set up the animated icons in Rio</strong></summary>
 
 **Rio** uses one optional font, [CodexHUDMotion.ttf](assets/CodexHUDMotion.ttf). Run these commands from the checkout to install or replace it.
 
@@ -276,6 +324,8 @@ Edit `~/.config/rio/config.toml` using the [Rio example](examples/rio.toml).
 - **Upgrading from the round clock** — change the font for the existing `E910`–`EA30` range from `CodexHUDv4` to `CodexHUDMotion`. All three ranges now use the same font.
 
 Restart Rio and run `codex --demo queue`. The font includes 16 frames of falling sand and 32 for the turn.
+
+</details>
 
 **Kitty** keeps the classic moon and clock. Install [CodexHUDv4.ttf](assets/CodexHUDv4.ttf), add the [symbol map](examples/kitty.conf) to `~/.config/kitty/kitty.conf` and restart Kitty.
 
@@ -316,7 +366,7 @@ git pull --ff-only
 
 New launches use the update immediately. Running sessions keep the previous version. Check with `codex --relay-version` in another tab.
 
-**Updating to 1.3.1 in Rio?** The installer leaves fonts and terminal settings untouched. For the hourglass, [replace the motion font and update the symbol map](#rio-and-kitty), then try `codex --demo queue`.
+The installer keeps your terminal settings and fonts. To switch from the clock to the hourglass in Rio, [update the font and symbol map](#rio-and-kitty), then run `codex --demo queue`.
 
 To uninstall, turn off any manual protection with `codex nosleep off`, remove the `source` line from `~/.zshrc`, then run `./install.sh uninstall`. Open a fresh tab. Profiles and conversations remain on disk.
 
