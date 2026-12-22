@@ -211,6 +211,20 @@ All switches in the [example configuration](examples/config.example.json) start 
 
 Explicit CLI options take priority. A fresh installation leaves permission settings to Codex. Relay accepts `on-request` or `never` for `approval`. Omit it to use the CLI default.
 
+### Workspace Write and Approve for me
+
+For one chat, run `codex --approve-for-me` from the project folder. Workspace Write limits where Codex can edit files. [Approve for me](https://developers.openai.com/codex/agent-approvals-security/#automatic-approval-reviews) sends eligible requests to a separate reviewer that can approve or deny them.
+
+To use both by default, set these top-level keys in the active profile’s `config.toml`. If profiles share `~/.codex/config.toml`, edit that file once.
+
+```toml
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+```
+
+If Relay’s `config.json` already sets `sandbox` or `approval`, remove those overrides or set them to `workspace-write` and `on-request` respectively.
+
 <details>
 <summary><strong>What does a continuation share?</strong></summary>
 

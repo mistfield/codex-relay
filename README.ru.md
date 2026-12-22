@@ -211,6 +211,20 @@ Relay видит только операции, которые Codex запис�
 
 Явные флаги командной строки имеют приоритет. При первой установке права доступа определяет сам Codex. Для параметра `approval` в Relay доступны значения `on-request` или `never`. Чтобы оставить выбор за Codex, пропусти этот параметр.
 
+### Workspace Write и Approve for me
+
+Для одного чата запусти `codex --approve-for-me` из папки проекта. Workspace Write ограничивает список папок, в которых Codex может менять файлы. [Approve for me](https://developers.openai.com/codex/agent-approvals-security/#automatic-approval-reviews) передаёт подходящие запросы на дополнительные права отдельному агенту. Он может разрешить действие или отклонить его.
+
+Чтобы включить оба параметра по умолчанию, задай эти значения в начале `config.toml` активного профиля, до первой секции. Если профили используют общий файл `~/.codex/config.toml`, достаточно изменить его один раз.
+
+```toml
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+```
+
+Если в `config.json` Relay уже заданы `sandbox` или `approval`, убери их либо укажи для них `workspace-write` и `on-request` соответственно.
+
 <details>
 <summary><strong>Что передаётся при продолжении диалога?</strong></summary>
 
