@@ -1,5 +1,6 @@
 //! Launch the real Codex client on the user's terminal, preserving exit status
 //! and leaving the active client in place if local history cannot be read.
+mod drain;
 mod model;
 mod naming;
 mod watch;
@@ -15,6 +16,7 @@ use crate::{
     ui::{self, Terminal, status::Status},
 };
 use anyhow::{Context, Result};
+use drain::{Drain, Step};
 use std::{
     collections::HashMap,
     env,
@@ -22,7 +24,7 @@ use std::{
     path::Path,
     process::Command,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use watch::Watch;
 
@@ -32,75 +34,6 @@ struct ClientExit {
     limit: Option<Conversation>,
     missing_request: bool,
     choice: Option<model::Choice>,
-}
-
-// Keep supervising the same client while jobs finish. It still owns the
-// terminal and its profile lease. A server or a missing end event must not
-// hold the window forever.
-struct Drain {
-    id: String,
-    idle: Instant,
-    deadline: Instant,
-    last_notice: Option<u64>,
-}
-impl Drain {
-    fn new(id: &str) -> Self {
-        let start = Instant::now();
-        Self {
-            id: id.to_owned(),
-            idle: start + runtime::env_secs("CODEX_RELAY_DRAIN_SEC", 1.),
-            deadline: start + runtime::env_secs("CODEX_RELAY_MAX_DRAIN_SEC", 300.),
-            last_notice: None,
-        }
-    }
-
-    fn ready(&mut self, active: bool, hud: &Status, account: &str) -> bool {
-        let now = Instant::now();
-        if now >= self.deadline {
-            return true;
-        }
-        if !active {
-            if self.last_notice.take().is_some() {
-                // Allow one final flush after observing the last completion.
-                self.idle = self.idle.max(now + Duration::from_millis(300));
-                hud.finishing(account, None);
-            }
-            return now >= self.idle;
-        }
-        let left = (self.deadline - now).as_secs() + 1;
-        if self.last_notice != Some(left) {
-            if hud.enabled {
-                hud.finishing(account, Some(left));
-            } else if self.last_notice.is_none() {
-                eprintln!("Waiting up to {left}s for running commands to finish.");
-            }
-            self.last_notice = Some(left);
-        }
-        false
-    }
-
-    fn update(
-        state: &mut Option<Self>,
-        watch: &Watch,
-        events: &watch::Events,
-        hud: &Status,
-        account: &str,
-    ) {
-        let id = watch.tracked.as_ref().map(|row| row.id.as_str());
-        if state
-            .as_ref()
-            .is_some_and(|d| events.turn || Some(d.id.as_str()) != id)
-        {
-            // The user resumed work or changed threads in the same client.
-            *state = None;
-            hud.finishing(account, None);
-        }
-        if events.limit
-            && let Some(id) = id
-        {
-            state.get_or_insert_with(|| Self::new(id));
-        }
-    }
 }
 
 struct Launch<'a> {
@@ -137,7 +70,7 @@ impl Launch<'_> {
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
         let mut hit = false;
-        let mut drain: Option<Drain> = None;
+        let mut drain = Drain::default();
         let mut interrupted = false;
         let mut watching = true;
         loop {
@@ -158,18 +91,21 @@ impl Launch<'_> {
                 };
                 match observation {
                     Ok(events) => {
-                        Drain::update(&mut drain, &watch, &events, hud, &self.profile.name);
-                        if let Some(wait) = &mut drain {
-                            hit = finished
-                                || wait.ready(watch.work.active(), hud, &self.profile.name);
-                        } else {
-                            naming.apply(self, &watch, finished);
+                        let step = drain.poll(
+                            &watch,
+                            &events,
+                            (!finished).then_some(child.id()),
+                            hud,
+                            &self.profile.name,
+                        );
+                        match step {
+                            Step::Live => naming.apply(self, &watch, finished),
+                            Step::Switch => hit = true,
+                            Step::Wait(..) | Step::Flush => {}
                         }
                     }
                     Err(_) => {
-                        if drain.take().is_some() {
-                            hud.finishing(&self.profile.name, None);
-                        }
+                        drain.clear_notice(hud, &self.profile.name);
                         watching = false;
                         eprintln!(
                             "Relay monitoring stopped. Waiting for the current client to exit."
@@ -195,9 +131,7 @@ impl Launch<'_> {
         }
         let code = runtime::code(child.wait()?);
         hud.settle_title(true);
-        if drain.is_some_and(|d| d.last_notice.is_some()) {
-            hud.finishing(&self.profile.name, None);
-        }
+        drain.clear_notice(hud, &self.profile.name);
         drop(saved);
         if (interrupted || hit && code != 0) && hud.enabled {
             ui::err(ui::RESET);

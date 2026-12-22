@@ -130,18 +130,23 @@ Relay skips the hint if you pass `--profile` or already have `developer_instruct
 
 ### What happens during a switch
 
-With `share_history` enabled, Relay checks profiles and prepares the transcript as soon as Codex reports a usage limit. In Rio and Kitty the arrow stays visible for at least 0.8 seconds with the default settings. The window title changes from `codex · 2 · web` to `codex · 3 · web` when the new client starts.
+With `share_history` enabled, Relay can switch profiles after a usage limit. The new chat gets messages Codex recorded before the switch, including follow-ups rejected by the limit. Unsent drafts stay out of the transcript.
 
-**A running command can be interrupted.** Relay waits up to five minutes by default for work it can see in the log. After a switch, check the result before repeating a command.
+Once the wait ends, Relay checks profiles and prepares the transcript. In Rio and Kitty the arrow stays visible for at least 0.8 seconds with the default settings. The window title changes from `codex · 2 · web` to `codex · 3 · web` when the new client starts.
+
+**The countdown shows the maximum wait before Relay looks for another profile.** A running command can be interrupted. Check its result before repeating it.
 
 <details>
 <summary><strong>How long does Relay wait for a command?</strong></summary>
 
-When Codex reports a usage limit, Relay gives the client one second to finish writing events. If the log shows a command still running, Relay keeps the client open and its profile reserved for up to five minutes. The window title shows a countdown. Starting a new turn or changing chats in that window cancels the pending switch.
+With no outstanding work, Relay gives Codex one second to finish writing events. Otherwise the window title explains the wait.
 
-For a long build or render, run `CODEX_RELAY_MAX_DRAIN_SEC=1800 codex` to allow up to 30 minutes from the time Relay detects the limit. `CODEX_RELAY_DRAIN_SEC` changes the initial pause. The overall deadline also caps this pause.
+- `limit · 5:00 max · waiting for commands` — Relay sees a command in progress. It also checks for a local shell job on macOS when a script has yet to report its result.
+- `limit · 0:30 max · awaiting confirmation` — only unconfirmed script or polling results remain. Relay keeps the warning in the transcript if confirmation never arrives.
 
-Relay can only track work that Codex records. At the deadline Relay closes the old client. If the client exits on its own, the wait ends immediately. Either case can interrupt a command. Relay records known outcomes and unconfirmed work in `conversation.md` and asks the next chat to check before retrying. The summary omits command text and output.
+Both timers start at the **first limit**. They run in parallel and stop early when work finishes or the client exits. A new message pauses the switch while Codex handles it. Another rejection uses the time left. If work resumes or you change chats, the old countdown no longer applies.
+
+At the deadline Relay closes the old client. It records known outcomes and unconfirmed work in `conversation.md` without including command text or output. For a long build, `CODEX_RELAY_MAX_DRAIN_SEC=1800 codex` allows up to 30 minutes. This overall limit also caps the confirmation wait (`CODEX_RELAY_CONFIRM_SEC`) and the initial pause (`CODEX_RELAY_DRAIN_SEC`).
 
 </details>
 

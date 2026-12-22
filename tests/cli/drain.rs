@@ -14,7 +14,7 @@ fn start() -> Vec<Value> {
     ]
 }
 
-fn end(id: &str, success: bool) -> Value {
+pub(super) fn end(id: &str, success: bool) -> Value {
     let (status, code) = if success {
         ("completed", 0)
     } else {
@@ -24,6 +24,55 @@ fn end(id: &str, success: bool) -> Value {
         "type":"CommandExecution","process_id":id,"source":"unified_exec_startup",
         "id":"private-id","status":status,"exit_code":code,"aggregated_output":"private-output"
     }}})
+}
+
+fn script(cell: u32, wait: bool, finished: bool) -> [Value; 2] {
+    let id = format!("private-{cell}-{wait}-{finished}");
+    let call = if wait {
+        json!({"type":"function_call","name":"wait","call_id":id,
+            "arguments":json!({"cell_id":cell.to_string()}).to_string()})
+    } else {
+        json!({"type":"custom_tool_call","name":"exec","call_id":id,"input":"private-script"})
+    };
+    let text = if finished {
+        "Script completed\nWall time 0.1 seconds\nOutput:\n".to_owned()
+    } else {
+        format!("Script running with cell ID {cell}\nWall time 0.1 seconds\nOutput:\n")
+    };
+    let kind = if wait {
+        "function_call_output"
+    } else {
+        "custom_tool_call_output"
+    };
+    [
+        json!({"type":"response_item","payload":call}),
+        json!({"type":"response_item","payload":{"type":kind,"call_id":id,
+            "output":[{"type":"input_text","text":text}]}}),
+    ]
+}
+
+pub(super) fn collect_scripts(l: &Lab) {
+    for cell in [10, 11] {
+        for event in script(cell, true, true) {
+            append(l, event);
+        }
+    }
+}
+
+pub(super) fn scripts(with_process: bool) -> Lab {
+    let l = Lab::new();
+    l.shared();
+    let mut data = vec![meta(SID1, &l.web), user("Initial task")];
+    data.extend(script(10, false, false));
+    if with_process {
+        data.extend(start());
+    }
+    data.extend(script(11, false, false));
+    data.extend(script(11, true, false));
+    data.push(denial());
+    l.emit(1, SID1, &data);
+    l.put("interrupt-1", "");
+    l
 }
 
 pub(super) fn setup() -> Lab {
@@ -44,6 +93,7 @@ fn waiting(l: &Lab) -> std::process::Child {
         .cmd(&["1"])
         .env("CODEX_RELAY_DRAIN_SEC", "0.1")
         .env("CODEX_RELAY_MAX_DRAIN_SEC", "5")
+        .env("CODEX_RELAY_CONFIRM_SEC", "0.75")
         .stderr(fs::File::create(&notice).unwrap())
         .spawn()
         .unwrap();
@@ -55,6 +105,78 @@ fn waiting(l: &Lab) -> std::process::Child {
         log.contains("for running commands to finish")
     });
     child
+}
+
+#[test]
+fn finished_process_and_two_uncollected_scripts_do_not_restart_the_wait_on_retry() {
+    let l = scripts(true);
+    let mut child = waiting(&l);
+    // The command finishes between the last message and its denial. A raw
+    // message and its display event must still represent just one request.
+    let begin = Instant::now();
+    append(
+        &l,
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+    );
+    append(&l, user("First correction"));
+    append(&l, denial());
+    thread::sleep(Duration::from_millis(1250));
+    assert_eq!(l.activity("launches"), ["1"]);
+    append(
+        &l,
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+    );
+    append(
+        &l,
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Second correction"}]}}),
+    );
+    append(&l, user("Second correction"));
+    append(&l, end("83921", true));
+    append(&l, denial());
+    assert!(child.wait().unwrap().success());
+    assert!(
+        begin.elapsed() < Duration::from_secs(4),
+        "wait was extended"
+    );
+    assert_eq!(l.activity("launches"), ["1", "2"]);
+    let note = read(&l.notes()[0]);
+    for message in ["Initial task", "First correction", "Second correction"] {
+        assert_eq!(note.matches(message).count(), 1, "{note}");
+    }
+    assert!(note.find("First correction") < note.find("Second correction"));
+    assert!(
+        note.contains("без подтверждённого завершения — 2"),
+        "{note}"
+    );
+    assert!(note.contains("завершились успешно — 1"), "{note}");
+    assert!(!note.contains("private-") && !note.contains("83921"));
+    assert!(
+        l.argv("2")
+            .last()
+            .unwrap()
+            .contains("перед повторным запуском")
+    );
+}
+
+#[test]
+fn scripts_alone_have_a_shorter_timeout_and_keep_the_warning() {
+    let l = scripts(false);
+    let begin = Instant::now();
+    let message = run(
+        l.cmd(&["1"])
+            .env("CODEX_RELAY_MAX_DRAIN_SEC", "5")
+            .env("CODEX_RELAY_CONFIRM_SEC", "0.8"),
+        0,
+    );
+    assert!(
+        (0.8..4.0).contains(&begin.elapsed().as_secs_f64()),
+        "{message}"
+    );
+    assert!(message.contains("confirmation") && message.contains("unconfirmed"));
+    assert!(!message.contains("private-"));
+    assert_eq!(l.activity("launches"), ["1", "2"]);
+    assert_eq!(l.count(), 0);
 }
 
 pub(super) fn append(l: &Lab, event: Value) {

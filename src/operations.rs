@@ -3,6 +3,12 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitFor {
+    Commands,
+    Confirmation,
+}
+
 #[derive(Default)]
 pub struct Operations {
     calls: HashMap<String, Tool>,
@@ -114,8 +120,27 @@ pub fn limit(record: &Value) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("usage_limit_exceeded"))
 }
 
+// A rejected retry also has a task_started and a user message. Retain the
+// original limit through those events, including any results logged between
+// the message and its rejection. A new job or a different outcome ends it.
+pub fn resumed(record: &Value) -> bool {
+    let p = &record["payload"];
+    match (record["type"].as_str(), p["type"].as_str()) {
+        (Some("event_msg"), Some("task_complete")) => !limit(record),
+        (Some("event_msg"), Some("turn_aborted" | "exec_command_begin")) => true,
+        (Some("event_msg"), Some("item_started")) => p["item"]["type"] == "CommandExecution",
+        (Some("response_item"), Some("custom_tool_call" | "function_call")) => {
+            !matches!(p["name"].as_str(), Some("wait" | "write_stdin"))
+        }
+        _ => false,
+    }
+}
+
 impl Operations {
     pub fn observe(&mut self, record: &Value) {
+        if self.after_limit && resumed(record) {
+            self.after_limit = false;
+        }
         let p = &record["payload"];
         if record["type"] == "response_item" {
             if let Some(id) = p["call_id"].as_str() {
@@ -141,7 +166,6 @@ impl Operations {
         }
         match p["type"].as_str() {
             Some("task_complete") if limit(record) => self.after_limit = true,
-            Some("task_started") => self.after_limit = false,
             Some("item_started" | "item_completed") if p["item"]["type"] == "CommandExecution" => {
                 self.command(&p["item"], p["type"] == "item_started");
             }
@@ -263,8 +287,32 @@ impl Operations {
         }
     }
 
+    // A yielded code-mode cell stays in the log until Codex explicitly
+    // collects its result. It can outlive every process it was polling.
+    // Keep the uncertainty in history even when the shorter wait expires.
+    pub fn waiting_for(&self) -> Option<WaitFor> {
+        if !self.processes.is_empty()
+            || self.commands.values().any(Option::is_none)
+            || self
+                .calls
+                .values()
+                .any(|c| matches!(c, Tool::Shell | Tool::Exec))
+        {
+            Some(WaitFor::Commands)
+        } else if !self.cells.is_empty()
+            || self
+                .calls
+                .values()
+                .any(|c| matches!(c, Tool::Wait(_) | Tool::Stdin(_)))
+        {
+            Some(WaitFor::Confirmation)
+        } else {
+            None
+        }
+    }
+
     pub fn active(&self) -> bool {
-        self.pending() != 0 || self.calls.values().any(|t| !matches!(t, Tool::Other))
+        self.waiting_for().is_some()
     }
 
     fn pending(&self) -> usize {
@@ -304,6 +352,47 @@ mod tests {
     }
     fn hit() -> Value {
         json!({"type":"event_msg","payload":{"type":"task_complete","error":{"codex_error_info":"usage_limit_exceeded"}}})
+    }
+
+    #[test]
+    fn a_poll_is_not_evidence_that_a_command_is_still_running() {
+        let mut w = Operations::default();
+        w.observe(&call("wait", "cell", json!({"cell_id": 10})));
+        w.observe(&call("write_stdin", "poll", json!({"session_id": 5})));
+        assert_eq!(w.waiting_for(), Some(WaitFor::Confirmation));
+        w.observe(&call("exec_command", "job", Value::Null));
+        assert_eq!(w.waiting_for(), Some(WaitFor::Commands));
+        w.observe(&output("job", json!({"session_id": 5})));
+        assert_eq!(w.waiting_for(), Some(WaitFor::Commands));
+        w.observe(&done(5));
+        assert_eq!(w.waiting_for(), Some(WaitFor::Confirmation));
+        assert_eq!(w.summary().unanswered, 2);
+        w.observe(&output(
+            "poll",
+            json!("Process exited with code 0\nOutput:\n"),
+        ));
+        w.observe(&output("cell", json!("Script completed\nOutput:\n")));
+        assert_eq!(w.waiting_for(), None);
+    }
+
+    #[test]
+    fn result_during_a_rejected_retry_counts_but_work_after_recovery_does_not() {
+        let mut w = Operations::default();
+        w.observe(&call("exec", "first", Value::Null));
+        w.observe(&output("first", json!({"session_id": 11})));
+        w.observe(&hit());
+        w.observe(&json!({"type":"event_msg","payload":{"type":"task_started"}}));
+        let mut failure = done(11);
+        failure["payload"]["item"]["exit_code"] = json!(1);
+        w.observe(&failure);
+        w.observe(&hit());
+        assert_eq!(w.summary().failed, 1);
+        w.observe(&json!({"type":"event_msg","payload":{"type":"task_started"}}));
+        w.observe(&call("exec", "second", Value::Null));
+        w.observe(&output("second", json!({"session_id": 12})));
+        w.observe(&done(12));
+        assert_eq!(w.summary().succeeded, 0);
+        assert!(!w.active());
     }
 
     #[test]

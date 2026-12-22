@@ -1112,7 +1112,7 @@ fn interrupting_the_command_wait_releases_the_profile_and_restores_the_terminal(
     l.put("interrupt-1", "");
     let mut p = Pty::start(&mut active(&l, &["1"]));
     let frame = p.until("waiting for commands");
-    assert!(frame.contains("\x1b]0;codex · 1 · waiting for commands"));
+    assert!(frame.contains("\x1b]0;codex · 1 · limit · 5:00 max · waiting for commands"));
     assert!(!frame.contains("private-"));
     assert_eq!(l.count(), 1);
     p.interrupt();
@@ -1120,6 +1120,36 @@ fn interrupting_the_command_wait_releases_the_profile_and_restores_the_terminal(
     assert_eq!(l.count(), 0);
     assert!(l.notes().is_empty());
     assert_eq!(l.activity("launches"), ["1"]);
+}
+
+#[test]
+fn unconfirmed_scripts_show_the_short_countdown_and_release_on_collection() {
+    let l = drain::scripts(false);
+    let mut p = Pty::start(&mut active(&l, &["1"]));
+    let frame = p.until("awaiting confirmation");
+    assert!(frame.contains("\x1b]0;codex · 1 · limit · 0:30 max · awaiting confirmation"));
+    assert!(!frame.contains("private-"));
+    drain::collect_scripts(&l);
+    p.finish(0);
+    assert_eq!(l.activity("launches"), ["1", "2"]);
+    assert!(!read(&l.notes()[0]).contains("без подтверждённого завершения"));
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
+fn finishing_a_process_updates_the_reason_in_the_title_only() {
+    let l = drain::scripts(true);
+    let mut p = Pty::start(&mut active(&l, &["1"]));
+    p.until("waiting for commands");
+    drain::append(&l, drain::end("83921", false));
+    let changed = p.until("awaiting confirmation");
+    assert!(changed.contains("limit · 0:") && !changed.contains("private-"));
+    assert!(!changed.contains(ENTER) && !changed.contains(EXIT));
+    drain::collect_scripts(&l);
+    p.finish(0);
+    let note = read(&l.notes()[0]);
+    assert!(note.contains("с ошибкой — 1"));
+    assert!(!note.contains("без подтверждённого завершения"));
 }
 
 #[test]

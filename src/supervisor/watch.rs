@@ -46,6 +46,7 @@ pub struct Events {
     pub user: bool,
     parent: Option<String>,
     pub turn: bool,
+    pub resumed: bool,
 }
 impl Events {
     fn add(&mut self, record: &Value, start: f64, work: &mut operations::Operations) {
@@ -70,6 +71,8 @@ impl Events {
             self.limit = false;
         } else if operations::limit(record) {
             self.limit = true;
+        } else if operations::resumed(record) {
+            self.resumed = true;
         }
     }
     fn read(

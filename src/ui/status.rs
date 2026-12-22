@@ -4,6 +4,7 @@ mod light;
 use super::{ENTER, EXIT, clean, clip, color, err, interactive, size, title};
 use crate::{
     activity::LOW_SHORT,
+    operations::WaitFor,
     runtime::{self, home, pause},
 };
 use anyhow::Result;
@@ -690,11 +691,19 @@ impl Status {
         }
     }
     // The client still owns the screen. Use only the window title.
-    pub fn finishing(&self, account: &str, remaining: Option<u64>) {
+    pub fn finishing(&mut self, account: &str, remaining: Option<(WaitFor, u64)>) {
         if self.enabled {
+            // A short-lived handoff title must not overwrite the countdown.
+            self.settle_title = None;
             let suffix = remaining.map_or_else(
                 || self.project.clone(),
-                |s| format!("waiting for commands · {}:{:02}", s / 60, s % 60),
+                |(reason, s)| {
+                    let label = match reason {
+                        WaitFor::Commands => "waiting for commands",
+                        WaitFor::Confirmation => "awaiting confirmation",
+                    };
+                    format!("limit · {}:{:02} max · {label}", s / 60, s % 60)
+                },
             );
             title(&format!("codex · {account} · {suffix}"));
         }
