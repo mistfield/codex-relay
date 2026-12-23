@@ -1,6 +1,6 @@
 # Codex Relay
 
-[Русский](README.ru.md) · [Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Limits](#read-the-limits-view) · [Configuration](#configuration) · [Update](#update-or-uninstall)
+[Quick start](#quick-start) · [Commands](#commands) · [Conversations](#find-a-conversation) · [Limits](#read-the-limits-view) · [Configuration](#configuration) · [Update](#update-or-uninstall)
 
 **Codex Relay** launches [Codex CLI](https://github.com/openai/codex) on macOS. Run `codex` to pick an available profile, `codex acc ls` to check limits or `codex resume` to find a conversation across profiles.
 
