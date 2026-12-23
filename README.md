@@ -385,6 +385,8 @@ cargo test --locked
 
 The tests use temporary homes, a fake client, pseudo-terminals and simulated power settings. They require no sign-in.
 
-To rebuild the optional motion font, run `python3 assets/build_motion.py` with [fontTools](https://github.com/fonttools/fonttools) installed.
+Relay ships with the [Rio motion font](assets/CodexHUDMotion.ttf). To rebuild it from the classic font and the [Rust drawing code](examples/build_motion/shapes.rs), run `cargo run --locked --example build_motion`. This updates only the file in `assets/`. The font builder uses a development dependency, so a normal Relay build skips it.
+
+Run `cargo test --locked --example build_motion` to check that the generated font matches the committed file byte for byte and that older symbol maps still work.
 
 Independent project tested with Codex CLI `0.179.0` and Rio `0.5.32` on macOS. Relay depends on the local conversation format and `codex app-server` responses.

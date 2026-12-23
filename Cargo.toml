@@ -18,6 +18,13 @@ serde_json = "1"
 tempfile = "3"
 unicode-width = "0.2"
 
+[dev-dependencies]
+write-fonts = { version = "0.56", features = ["read"] }
+
+[[example]]
+name = "build_motion"
+test = true
+
 [profile.release]
 strip = true
 lto = "thin"

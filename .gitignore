@@ -4,7 +4,6 @@
 *.log
 *.bak
 *.tmp
-__pycache__/
 # Keep all local profiles, launch state, startup files and conversation data private.
 .env*
 .codex*/

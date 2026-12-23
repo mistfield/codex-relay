@@ -1,4 +1,5 @@
 //! A single transient frame between clients. Never clear the user's main buffer.
+mod glyphs;
 mod light;
 
 use super::{ENTER, EXIT, clean, clip, color, err, interactive, size, title};
@@ -9,6 +10,7 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::{DateTime, Local};
+use glyphs::{FRAMES, POUR_FRAMES, TURN_FRAMES};
 use std::{
     env,
     io::{self, IsTerminal, Write},
@@ -20,10 +22,6 @@ use unicode_width::UnicodeWidthStr;
 
 pub const TICK: Duration = Duration::from_millis(125);
 const MOTION: Duration = Duration::from_millis(40);
-// Keep these counts in sync with assets/build_motion.py.
-const POUR_FRAMES: u32 = 16;
-const TURN_FRAMES: u32 = 32;
-const FRAMES: u32 = 36;
 const PERIOD_MS: u64 = FRAMES as u64 * MOTION.as_millis() as u64;
 const REVEAL: Duration = Duration::from_millis(280);
 const TITLE_TIME: Duration = Duration::from_secs(3);
@@ -163,15 +161,15 @@ impl Icons {
     fn moon(self, ms: u64) -> char {
         let frame = motion_frame(ms);
         match self {
-            Self::Motion => char::from_u32(0xea40 + frame).unwrap(),
-            Self::V4 => char::from_u32(0xe900 + frame / 3).unwrap(),
+            Self::Motion => glyphs::moon(frame),
+            Self::V4 => glyphs::classic_moon(frame),
             Self::Unicode => '☾',
         }
     }
 
     fn star(self, ms: u64) -> char {
         if self == Self::Motion {
-            char::from_u32(0xea64 + motion_frame(ms)).unwrap()
+            glyphs::star(motion_frame(ms))
         } else {
             '✦'
         }
@@ -183,7 +181,7 @@ impl Icons {
         if self == Self::Unicode {
             ['◷', '◶', '◵', '◴'][tick as usize % 4]
         } else {
-            char::from_u32(0xe910 + (tick % 288) as u32).unwrap()
+            glyphs::clock(tick)
         }
     }
 }
