@@ -9,7 +9,7 @@ fn automatic_handoff_prefers_quota_over_a_slightly_earlier_reset() {
     l.remaining(3, 98, 37, reset + 18);
     let original = "x".repeat(228_005);
     l.emit(1, SID1, &[meta(SID1, &l.web), user(&original), denial()]);
-    l.run(&["1", "web"], 0);
+    l.run_pinned("1", &[], 0);
     assert_eq!(l.activity("launches"), ["1", "3"]);
     let prompt = l.argv("3").pop().unwrap();
     assert!(prompt.contains("part-0020.md") && prompt.contains(SID1));
@@ -58,9 +58,12 @@ fn only_automatic_transfers_wait_for_more_than_five_percent() {
     history(15);
     l.status(["five", "ok", "weekly"]);
     l.remaining(2, 5, 35, 0);
-    assert!(l.run(&["resume", SID1], 1).contains("codex acc ls"));
+    assert!(
+        l.run(&["resume", SID1], 1)
+            .contains("codex-relay account list")
+    );
     assert!(l.notes().is_empty() && l.activity("launches").is_empty());
-    l.run(&["2", "resume", SID1], 0);
+    l.run_pinned("2", &["resume", SID1], 0);
     assert!(l.argv("2").last().unwrap().contains("part-0015.md"));
     l.remaining(1, 1, 10, 0);
     l.run(&["resume", SID1], 0);
@@ -120,7 +123,7 @@ fn last_respects_project_boundaries_and_profile() {
         l.argv("2"),
         [nested.to_str().unwrap(), "resume", SID2, "follow-up"]
     );
-    l.run(&["1", "web", "resume", "--last"], 0);
+    l.run_pinned("1", &["resume", "--last"], 0);
     assert_eq!(l.argv("1")[2], SID1);
     l.run(&["resume", "--last", "--all"], 0);
     assert_eq!(l.argv("3"), [other.to_str().unwrap(), "resume", SID3]);
@@ -147,13 +150,13 @@ fn ambiguous_title_requires_a_selection() {
     assert!(l.activity("probes").is_empty());
 }
 #[test]
-fn explicit_project_and_cd_cannot_redirect_a_chat() {
+fn explicit_cd_cannot_redirect_a_chat() {
     let l = Lab::new();
     let other = l.web.with_file_name("service");
     l.log(1, SID1, "Other", &other);
     assert!(
-        l.run(&["web", "resume", SID1], 2)
-            .contains("not found in web")
+        l.run(&["-C", ".", "resume", SID1], 2)
+            .contains("not found in website")
     );
     l.run(&["-C", ".", "resume", "--all"], 2);
     assert!(l.activity("probes").is_empty());
@@ -192,7 +195,10 @@ fn history_sharing_requires_opt_in() {
     l.log(2, SID2, "Talk", &l.web);
     l.status(["ok", "five", "ok"]);
     l.run(&["resume", SID2], 1);
-    assert!(l.run(&["1", "resume", SID2], 2).contains("Cross-account"));
+    assert!(
+        l.run_pinned("1", &["resume", SID2], 2)
+            .contains("Cross-account")
+    );
     assert!(l.activity("launches").is_empty() && l.notes().is_empty());
 }
 #[test]
@@ -383,7 +389,7 @@ fn background_tasks_cannot_trigger_switching() {
 fn copy_log(l: &Lab, entries: &[Value]) -> PathBuf {
     l.shared();
     fs::write(l.rollout(2, SID2), records(entries)).unwrap();
-    l.run(&["1", "resume", SID2], 0);
+    l.run_pinned("1", &["resume", SID2], 0);
     l.notes().pop().unwrap()
 }
 #[test]
@@ -399,7 +405,7 @@ fn progress_is_not_final_and_each_snapshot_is_immutable() {
     let mut entries = vec![m, q, msg];
     entries[2]["payload"]["item"]["content"] = json!("Finished");
     fs::write(l.rollout(2, SID2), records(&entries)).unwrap();
-    l.run(&["1", "resume", SID2], 0);
+    l.run_pinned("1", &["resume", SID2], 0);
     let second = l.notes().into_iter().find(|p| p != &first).unwrap();
     assert_eq!(read(&first), before);
     assert!(read(&second).contains("Finished") && !read(&second).contains("отсутствует"));
@@ -482,7 +488,7 @@ fn a_continuation_cannot_inherit_a_title_from_another_project() {
     let l = Lab::new();
     l.log(1, SID1, "Private title", &l.web.with_file_name("service"));
     l.log(2, SID2, &format!("Continue session {SID1}"), &l.web);
-    l.run(&["2", "resume", "--all", "Private title"], 2);
+    l.run_pinned("2", &["resume", "--all", "Private title"], 2);
     assert!(l.activity("probes").is_empty());
 }
 #[test]
@@ -494,7 +500,7 @@ fn invalid_or_empty_source_leaves_no_partial_note() {
         vec![meta(SID2, &l.web), user("Question"), meta(SID1, &l.web)],
     ] {
         fs::write(l.rollout(2, SID2), records(&rows)).unwrap();
-        l.run(&["1", "resume", SID2], 2);
+        l.run_pinned("1", &["resume", SID2], 2);
         assert!(l.notes().is_empty() && l.activity("launches").is_empty());
     }
 }
@@ -542,7 +548,7 @@ fn lookup_of_truncated_continuation_title_uses_read_only_index() {
     run(l.command("/usr/bin/sqlite3").arg(&database)
         .arg(format!("CREATE TABLE threads(id TEXT,first_user_message TEXT); INSERT INTO threads VALUES ('{SID2}','Продолжи сессию {SID1} (диалог)');")),0);
     let bytes = fs::read(&database).unwrap();
-    l.run(&["2", "resume", "Начало"], 0);
+    l.run_pinned("2", &["resume", "Начало"], 0);
     assert_eq!(l.argv("2")[2], SID2);
     assert_eq!(fs::read(&database).unwrap(), bytes);
 }
@@ -573,7 +579,7 @@ fn image_only_list_at_end_keeps_both_paths() {
     let l = Lab::new();
     l.shared();
     l.log(1, SID1, "Photos", &l.web);
-    l.run(&["2", "resume", SID1, "-i", "first.png", "second.png"], 0);
+    l.run_pinned("2", &["resume", SID1, "-i", "first.png", "second.png"], 0);
     let args = l.argv("2");
     assert!(
         !args.last().unwrap().contains("second.png"),
@@ -587,8 +593,9 @@ fn control_explicit_end_of_image_list_keeps_both_paths() {
     let l = Lab::new();
     l.shared();
     l.log(1, SID1, "Photos", &l.web);
-    l.run(
-        &["2", "resume", SID1, "-i", "first.png", "second.png", "--"],
+    l.run_pinned(
+        "2",
+        &["resume", SID1, "-i", "first.png", "second.png", "--"],
         0,
     );
     let args = l.argv("2");

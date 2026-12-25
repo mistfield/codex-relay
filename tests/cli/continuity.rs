@@ -2,7 +2,7 @@
 use super::*;
 
 fn continue_from(l: &Lab, previous: &str, profile: &str) -> String {
-    l.run(&[profile, "resume", previous], 0);
+    l.run_pinned(profile, &["resume", previous], 0);
     l.argv(profile).pop().unwrap()
 }
 

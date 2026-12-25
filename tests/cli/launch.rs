@@ -5,7 +5,7 @@ fn clean_home_leaves_policy_to_codex() {
     let l = Lab::new();
     fs::remove_file(l.home.join(SETTINGS)).unwrap();
     l.put(".codex/config.toml", "private settings");
-    l.run(&["2", "a request"], 0);
+    l.run_pinned("2", &["a request"], 0);
     assert_eq!(l.argv("2"), [l.web.to_str().unwrap(), "a request"]);
     assert!(!l.profile(2).join("config.toml").exists());
     assert_eq!(l.count(), 0);
@@ -15,7 +15,7 @@ fn config_is_home_scoped_and_explicit_flags_win() {
     let l = Lab::new();
     l.settings(json!({"sandbox":"workspace-write","approval":"on-request"}));
     fs::write(l.web.join("config.json"), r#"{"approval":"never"}"#).unwrap();
-    l.run(&["1", "one"], 0);
+    l.run(&["one"], 0);
     assert_eq!(
         &l.argv("1")[1..],
         ["-a", "on-request", "-s", "workspace-write", "one"]
@@ -32,10 +32,10 @@ fn config_is_home_scoped_and_explicit_flags_win() {
 #[test]
 fn excluded_default_is_never_probed_selected_or_used_for_admin() {
     let l = Lab::new();
-    l.run(&["acc", "ls"], 0);
+    l.run(&["account", "list"], 0);
     fs::remove_file(l.home.join("probes")).unwrap();
     l.settings(json!({"exclude_default":true}));
-    let table = l.run(&["acc", "ls"], 0);
+    let table = l.run(&["account", "list"], 0);
     let ids: Vec<_> = table
         .lines()
         .skip(1)
@@ -44,21 +44,59 @@ fn excluded_default_is_never_probed_selected_or_used_for_admin() {
     assert_eq!(ids, ["2", "3"]);
     let mut legacy = l.command(RELAY);
     assert!(run(legacy.args(["--account", "1", "--"]), 2).contains("excluded from Relay"));
-    for args in [
-        &["1"][..],
-        &["default"],
-        &["acc", "login", "1"],
-        &["logout"],
-    ] {
+    for args in [&["account", "login", "1"][..], &["logout"]] {
         assert!(l.run(args, 2).contains("excluded from Relay"));
     }
     l.run(&[], 0);
     assert!(!l.activity("probes").iter().any(|id| id == "1"));
     assert!(!l.home.join("args-1").exists());
     assert!(l.home.join("args-2").exists() || l.home.join("args-3").exists());
-    l.run(&["2", "login", "status"], 0);
+    l.run_pinned("2", &["login", "status"], 0);
     assert_eq!(&l.argv("2")[1..], ["login", "status"]);
     l.run(&["--version"], 0);
+}
+
+#[test]
+fn account_one_keeps_its_history_and_number_when_hidden_and_restored() {
+    let l = Lab::new();
+    let file = l.log(1, SID1, "Saved chat", &l.web);
+    let original = read(&file);
+    l.settings(json!({"exclude_default":true}));
+    assert!(l.run(&["resume", SID1], 2).contains("not found"));
+    for name in ["1", "default"] {
+        let error = l.run(&["account", "add", name], 2);
+        assert!(error.contains("reserved") && error.contains("\"exclude_default\": false"));
+    }
+    l.settings(json!({"exclude_default":false}));
+    let add = l.run(&["account", "add", "1"], 2);
+    assert!(add.contains("codex-relay account login 1 status"));
+    let remove = l.run(&["account", "archive", "--force", "1"], 2);
+    assert!(remove.contains("\"exclude_default\": true") && !remove.contains("login"));
+    assert!(l.activity("launches").is_empty() && l.activity("browser").is_empty());
+    assert!(l.activity("probes").is_empty());
+    l.run(&["resume", SID1], 0);
+    assert_eq!(&l.argv("1")[1..], ["resume", SID1]);
+    assert_eq!(read(file), original);
+}
+
+#[test]
+fn update_with_excluded_default_passes_through_without_selecting_an_account() {
+    let l = Lab::new();
+    l.settings(json!({"exclude_default":true}));
+    let mut update = l.cmd(&["update"]);
+    update
+        .env("CODEX_HOME", l.home.join("caller"))
+        .env("CLIENT_EXIT", "7");
+    run(&mut update, 7);
+    assert_eq!(&l.argv("caller")[1..], ["update"]);
+    assert!(l.activity("probes").is_empty());
+    assert_eq!(l.activity("launches"), ["caller"]);
+    assert!(
+        l.run_pinned("1", &["update"], 2)
+            .contains("excluded from Relay")
+    );
+    l.run_pinned("2", &["update"], 0);
+    assert_eq!(&l.argv("2")[1..], ["update"]);
 }
 
 #[test]
@@ -74,8 +112,8 @@ fn invalid_settings_stop_before_probe() {
 fn admin_commands_do_not_need_probes() {
     let l = Lab::new();
     for args in [
-        &["--version"][..],
-        &["resume", "--help"],
+        &["resume", "--help"][..],
+        &["help", "resume"],
         &["login", "status"],
         &["mcp", "list"],
         &["doctor"],
@@ -86,29 +124,122 @@ fn admin_commands_do_not_need_probes() {
     assert!(l.activity("probes").is_empty());
 }
 #[test]
-fn account_listing_uses_ls_in_help_and_errors() {
+fn account_commands_use_full_names_in_help_and_errors() {
     let l = Lab::new();
-    let help = l.run(&["acc", "help"], 0);
-    assert!(help.contains("codex acc ls"));
-    assert!(!help.contains("codex acc list"));
+    let help = l.run(&["account", "help"], 0);
+    assert_eq!(help, l.run(&["account"], 0));
+    for command in ["list", "add", "login", "archive"] {
+        assert!(help.contains(&format!("codex-relay account {command}")));
+    }
     assert!(
-        l.run(&["acc", "list"], 2)
+        l.run(&["account", "ls"], 2)
             .contains("Unknown account command")
     );
-    let usage = "usage: codex acc ls [-h]";
-    assert!(l.run(&["acc", "ls", "--help"], 0).starts_with(usage));
-    assert_eq!(l.run(&["acc", "ls", "--bad"], 2).trim(), usage);
-    assert!(l.run(&["99"], 2).contains("Run codex acc ls."));
+    let usage = "Usage: codex-relay account list [--accounts-dir <folder>]";
+    assert!(l.run(&["account", "list", "--help"], 0).starts_with(usage));
+    assert_eq!(l.run(&["account", "list", "--bad"], 2).trim(), usage);
+    for retired in [
+        "codex 2",
+        "<project>",
+        "--title",
+        "--demo",
+        "--relay-version",
+        "codex-relay acc ",
+        "account ls",
+        "account rm",
+        "account bind",
+        "account unbind",
+    ] {
+        assert!(!help.contains(retired), "{help}");
+    }
+    assert!(help.contains("codex-relay --help"));
+    assert!(
+        l.run_pinned("99", &[], 2)
+            .contains("Run codex-relay account list.")
+    );
     assert!(l.activity("probes").is_empty());
+}
+
+#[test]
+fn retired_commands_suggest_their_replacement_without_side_effects() {
+    let l = Lab::new();
+    l.put(SETTINGS, "invalid");
+    for (args, replacement) in [
+        (&["acc", "ls"][..], "account list"),
+        (&["acc", "add", "work"], "account add"),
+        (&["acc", "login", "2"], "account login"),
+        (&["acc", "rm", "--force", "2"], "account archive"),
+        (&["--demo"], "demo [start | queue]"),
+        (&["--demo", "queue"], "demo [start | queue]"),
+        (&["--all"], "resume --all"),
+    ] {
+        assert!(
+            l.run(args, 2)
+                .contains(&format!("codex-relay {replacement}"))
+        );
+    }
+    assert!(!l.base.join("work").exists() && l.profile(2).exists());
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+    assert!(l.activity("browser").is_empty());
+}
+
+#[test]
+fn account_selection_needs_no_extra_separator_and_preserves_native_arguments() {
+    let l = Lab::new();
+    l.run(&["--account", "2"], 0);
+    assert_eq!(l.argv("2"), [l.web.to_str().unwrap()]);
+    for args in [
+        &["login", "status"][..],
+        &["exec", "demo"],
+        &["-i", "first", "second", "--", "account list"],
+        &["--help"],
+    ] {
+        run(l.cmd(&["--account", "2"]).args(args), 0);
+        assert_eq!(&l.argv("2")[1..], args);
+    }
+    l.run(&["--account=3", "hello"], 0);
+    assert_eq!(&l.argv("3")[1..], ["hello"]);
+    assert!(!l.home.join("args-1").exists());
+}
+
+#[test]
+fn invalid_account_options_never_select_a_fallback() {
+    let l = Lab::new();
+    for args in [
+        &["--account"][..],
+        &["--account", ""],
+        &["--account="],
+        &["--account", "--"],
+        &["--account", "2", "--account", "1"],
+        &["--account", "2", "--bound", "3", "--"],
+        &["--account", "2", "demo"],
+        &["--account", "2", "--demo"],
+        &["--account", "2", "nosleep", "on"],
+        &["--account", "2", "account", "archive", "-f", "3"],
+        &["--account", "2", "--all"],
+        &["--bound", "2", "exec", "--json", "-"],
+        &["--account", "99"],
+    ] {
+        l.run(args, 2);
+    }
+    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+    assert!(l.profile(3).exists());
+    assert!(l.activity("transitions").is_empty());
 }
 
 #[test]
 fn profile_help_never_changes_accounts_or_starts_codex() {
     let l = Lab::new();
-    for (action, name) in [("add", "work"), ("login", "2"), ("rm", "2")] {
+    for (action, name) in [("add", "work"), ("login", "2"), ("archive", "2")] {
         for flag in ["--help", "-h"] {
-            for args in [&["acc", action, name, flag][..], &["acc", action, flag]] {
-                assert!(l.run(args, 0).contains(&format!("codex acc {action}")));
+            for args in [
+                &["account", action, name, flag][..],
+                &["account", action, flag],
+            ] {
+                assert!(
+                    l.run(args, 0)
+                        .contains(&format!("codex-relay account {action}"))
+                );
             }
         }
     }
@@ -122,7 +253,7 @@ fn profile_help_never_changes_accounts_or_starts_codex() {
 #[test]
 fn a_login_status_check_does_not_restart_the_daemon() {
     let l = Lab::new();
-    l.run(&["acc", "login", "2", "status"], 0);
+    l.run(&["account", "login", "2", "status"], 0);
     assert_eq!(l.activity("launches"), ["2"]);
     assert_eq!(&l.argv("2")[1..], ["login", "status"]);
     assert!(!l.base.join(".relay-cache").exists());
@@ -132,7 +263,7 @@ fn a_login_status_check_does_not_restart_the_daemon() {
 fn add_requires_an_explicit_sign_in_method_for_native_login() {
     let l = Lab::new();
     for option in ["--", "status", "--unexpected"] {
-        l.run(&["acc", "add", "work", option], 2);
+        l.run(&["account", "add", "work", option], 2);
         assert!(!l.base.join("work").exists());
     }
     assert!(l.activity("launches").is_empty());
@@ -143,11 +274,13 @@ fn add_requires_an_explicit_sign_in_method_for_native_login() {
 fn a_closed_output_pipe_exits_cleanly() {
     let l = Lab::new();
     for args in [
-        &["acc", "help"][..],
-        &["acc", "ls"],
+        &["account", "help"][..],
+        &["account", "list"],
         &["nosleep", "status"],
-        &["--demo"],
-        &["--demo", "queue"],
+        &["demo"],
+        &["demo", "start"],
+        &["demo", "queue"],
+        &["demo", "--help"],
         &["--relay-version"],
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -161,45 +294,217 @@ fn a_closed_output_pipe_exits_cleanly() {
 fn numeric_names_and_reserved_words() {
     let l = Lab::new();
     fs::create_dir(l.base.join("01")).unwrap();
-    assert_eq!(l.run(&["acc", "ls"], 0).lines().count(), 4);
+    assert_eq!(l.run(&["account", "list"], 0).lines().count(), 4);
     for name in ["01", "00", "0", "99", "free"] {
-        l.run(&[name, "web"], 2);
+        l.run_pinned(name, &[], 2);
     }
-    for name in [
-        "web",
-        "../../other",
-        "app-server",
-        "acc",
-        "resume",
-        "1",
-        "0",
-    ] {
-        l.run(&["acc", "add", name], 2);
+    for name in ["../../other", "app-server", "acc", "resume", "1", "0"] {
+        l.run(&["account", "add", name], 2);
     }
     assert!(l.activity("launches").is_empty());
 }
 #[test]
-fn named_profile_and_project_in_either_order() {
+fn words_and_numbers_are_prompts_even_with_old_project_settings_or_matching_profiles() {
     let l = Lab::new();
+    l.settings(json!({
+        "projects":{"anim":"~/Projects/website", "flow":"~/missing", "life":"~/also-missing"},
+        "exclude_default":true,
+    }));
     fs::create_dir(l.base.join("work")).unwrap();
-    for args in [["work", "api"], ["api", "work"]] {
-        l.run(&args, 0);
+    l.lock("2", json!({}));
+    l.lock("work", json!({}));
+    let cwd = l.home.join("Projects");
+    for word in [
+        "anim",
+        "flow",
+        "life",
+        "amanita",
+        "work",
+        "free",
+        "default",
+        "0",
+        "1",
+        "2",
+        "17",
+        "999",
+        "001",
+        "hello world",
+    ] {
+        run(l.cmd(&[word]).current_dir(&cwd), 0);
+        assert_eq!(l.argv("3"), [cwd.to_str().unwrap(), word]);
+    }
+    assert!(
+        !l.activity("probes")
+            .iter()
+            .any(|v| matches!(v.as_str(), "1" | "2" | "work"))
+    );
+}
+
+#[test]
+fn native_cd_resolves_a_project_relative_to_the_shell_directory() {
+    let l = Lab::new();
+    let projects = l.home.join("Projects");
+    let dir = projects.join("amanita");
+    fs::create_dir(&dir).unwrap();
+    for flag in ["-C", "--cd"] {
+        run(l.cmd(&[flag, "amanita", "2"]).current_dir(&projects), 0);
         assert_eq!(
-            l.argv("work"),
-            [l.home.join("Projects/service").to_str().unwrap()]
+            l.argv("1"),
+            [dir.to_str().unwrap(), flag, dir.to_str().unwrap(), "2"]
         );
     }
+    let out = run(l.cmd(&["-C", "flow"]).current_dir(&projects), 2);
+    assert!(out.contains("Folder not found"));
+    assert_eq!(l.activity("launches"), ["1", "1"]);
 }
+
+#[test]
+fn relay_has_its_own_help_and_version_even_without_valid_settings() {
+    let l = Lab::new();
+    l.put(SETTINGS, "invalid");
+    for arg in ["--version", "-V", "--relay-version"] {
+        assert_eq!(
+            l.run(&[arg], 0).trim(),
+            concat!("codex-relay ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+    for arg in ["--help", "-h", "help"] {
+        let help = l.run(&[arg], 0);
+        for command in [
+            "account list",
+            "account add",
+            "resume --all",
+            "demo",
+            "--version",
+            "nosleep",
+        ] {
+            assert!(help.contains(&format!("codex-relay {command}")));
+            assert!(!help.contains(&format!("codex {command}")));
+        }
+        for retired in ["--demo", "codex-relay acc ", "--account 2 --"] {
+            assert!(!help.contains(retired));
+        }
+    }
+    assert!(l.activity("launches").is_empty() && l.activity("probes").is_empty());
+}
+
+#[test]
+fn native_help_order_works_for_relay_topics_without_loading_profiles() {
+    let l = Lab::new();
+    l.put(SETTINGS, "invalid");
+    for topic in ["account", "demo", "nosleep"] {
+        let help = l.run(&["help", topic], 0);
+        assert!(help.contains(&format!("codex-relay {topic}")));
+        for flag in ["help", "-h", "--help"] {
+            assert_eq!(help, l.run(&[topic, flag], 0));
+        }
+    }
+    for action in [
+        "list", "add", "login", "archive", "bind", "unbind", "bindings",
+    ] {
+        let help = l.run(&["help", "account", action], 0);
+        assert!(help.contains(&format!("codex-relay account {action}")));
+        assert_eq!(help, l.run(&["account", action, "--help"], 0));
+        assert_eq!(help, l.run(&["account", "help", action], 0));
+    }
+    assert!(!l.locks.join(".workspace-bindings.json").exists());
+    assert!(l.activity("transitions").is_empty());
+    assert!(l.activity("browser").is_empty());
+    assert!(l.activity("launches").is_empty() && l.activity("probes").is_empty());
+}
+
+#[test]
+fn relay_command_names_remain_valid_chat_titles_and_profile_names() {
+    let l = Lab::new();
+    for (name, sid) in [("demo", SID1), ("account", SID2)] {
+        l.log(2, sid, name, &l.web);
+        l.run(&["resume", name], 0);
+        assert_eq!(&l.argv("2")[1..], ["resume", sid]);
+        fs::create_dir(l.base.join(name)).unwrap();
+        l.run(&["--account", name, "login", "status"], 0);
+        assert_eq!(&l.argv(name)[1..], ["login", "status"]);
+    }
+}
+
+#[test]
+fn pinned_codex_arguments_cannot_trigger_relay_management() {
+    let l = Lab::new();
+    for args in [
+        &["account", "archive", "-f", "2"][..],
+        &["account", "bind"],
+        &["account", "list"],
+        &["acc", "rm", "-f", "2"],
+        &["--all"],
+        &["nosleep", "off"],
+        &["demo"],
+        &["demo", "queue"],
+        &["--demo"],
+        &["--relay-version"],
+        &["--version"],
+        &["--help"],
+        &["--", "acc"],
+        &["--", "nosleep"],
+        &["--", "resume"],
+    ] {
+        l.run_pinned("1", args, 0);
+        assert_eq!(&l.argv("1")[1..], args);
+    }
+    assert!(l.profile(2).is_dir());
+    assert!(!l.locks.join(".workspace-bindings.json").exists());
+    assert!(l.activity("transitions").is_empty());
+}
+
+#[test]
+fn old_zsh_arguments_reach_codex_without_relay_settings_or_side_effects() {
+    let l = Lab::new();
+    l.put(SETTINGS, "invalid");
+    for args in [
+        &[][..],
+        &["resume", "--last"],
+        &["resume", "--all"],
+        &["--all"],
+        &["demo"],
+        &["demo", "queue"],
+        &["--demo"],
+        &["--help"],
+        &["--version"],
+        &["--relay-version"],
+        &["account", "add", "work"],
+        &["acc", "add", "work"],
+        &["account", "archive", "--force", "2"],
+        &["account", "bindings"],
+        &["account", "bind"],
+        &["nosleep"],
+        &["nosleep", "off"],
+        &["--account", "2", "--", "login"],
+        &["--", "acc"],
+        &["-C", "a b", "literal prompt"],
+    ] {
+        run(l.cmd(&["--"]).args(args), 0);
+        assert_eq!(&l.argv("1")[1..], args);
+    }
+    let mut original = l.cmd(&["--", "literal"]);
+    run(
+        original
+            .env("CLIENT_EXIT", "17")
+            .env("CODEX_HOME", l.profile(3)),
+        17,
+    );
+    assert_eq!(&l.argv("3")[1..], ["literal"]);
+    assert!(l.profile(2).is_dir() && !l.base.join("work").exists());
+    assert!(!l.locks.join(".workspace-bindings.json").exists());
+    for file in ["browser", "probes", "transitions"] {
+        assert!(l.activity(file).is_empty());
+    }
+    assert_eq!(l.count(), 0);
+}
+
 #[test]
 fn relative_working_directory_and_spaces() {
     let l = Lab::new();
     let folder = l.web.join("a b");
     fs::create_dir(&folder).unwrap();
-    for args in [
-        &["web", "--cd=a b"][..],
-        &["web", "-C", "a b"],
-        &["web", "-Ca b"],
-    ] {
+    for args in [&["--cd=a b"][..], &["-C", "a b"], &["-Ca b"]] {
         l.run(args, 0);
         let argv = l.argv("1");
         assert_eq!(Path::new(&argv[0]), folder);
@@ -216,7 +521,7 @@ fn relative_working_directory_and_spaces() {
 fn manual_profile_and_status_propagate() {
     let l = Lab::new();
     run(
-        l.cmd(&["2", "web", "exec", "say hello"])
+        l.pinned("2", &["exec", "say hello"])
             .env("CLIENT_EXIT", "7"),
         7,
     );
@@ -229,7 +534,7 @@ fn pipe_has_no_email_color_or_error_details() {
     let l = Lab::new();
     l.status(["ok", "error", "weekly"]);
     l.lock("2", json!({"session_id":SID2}));
-    let text = run(l.cmd(&["acc", "ls"]).env("CODEX_THREAD_ID", SID2), 0);
+    let text = run(l.cmd(&["account", "list"]).env("CODEX_THREAD_ID", SID2), 0);
     assert_eq!(text.lines().count(), 4);
     for expected in ["*2", "BUSY", "web", "READY", "WEEK LIMIT"] {
         assert!(text.contains(expected), "{text}");
@@ -247,7 +552,7 @@ fn a_large_profile_list_is_probed_once_per_row_and_rendered_in_order() {
     l.put("probe-11", "five");
     l.put("probe-15", "weekly");
     l.lock("18", json!({}));
-    let out = run(l.cmd(&["acc", "ls"]).env("PROBE_DELAY", "0.07"), 0);
+    let out = run(l.cmd(&["account", "list"]).env("PROBE_DELAY", "0.07"), 0);
     let rows: Vec<_> = out.lines().skip(1).collect();
     let mut probed: Vec<_> = l
         .activity("probes")
@@ -270,7 +575,7 @@ fn a_large_profile_list_is_probed_once_per_row_and_rendered_in_order() {
 fn manual_profile_is_not_substituted() {
     let l = Lab::new();
     l.lock("2", json!({}));
-    assert!(l.run(&["2"], 1).contains("unavailable"));
+    assert!(l.run_pinned("2", &[], 1).contains("unavailable"));
     assert!(l.activity("launches").is_empty() && l.activity("probes").is_empty());
 }
 #[test]
@@ -278,7 +583,7 @@ fn automatic_selection_skips_busy_profiles() {
     let l = Lab::new();
     l.lock("1", json!({}));
     l.status(["ok", "five", "ok"]);
-    l.run(&["web", "-m", "example", "мой текст"], 0);
+    l.run(&["-m", "example", "мой текст"], 0);
     assert_eq!(&l.argv("3")[1..], ["-m", "example", "мой текст"]);
     assert!(!l.activity("probes").contains(&"1".into()));
     assert_eq!(l.count(), 1);
@@ -292,7 +597,7 @@ fn busy_or_unverified_profiles_cannot_start() {
         ["missing", "error", "five"],
     ] {
         l.status(cases);
-        assert!(l.run(&[], 1).contains("codex acc ls"));
+        assert!(l.run(&[], 1).contains("codex-relay account list"));
     }
     assert!(l.activity("launches").is_empty());
     assert_eq!(l.count(), 0);
@@ -310,7 +615,7 @@ fn transient_failure_gets_one_retry_when_all_other_checks_fail() {
 #[test]
 fn cache_contains_no_identity_and_is_only_a_hint() {
     let l = Lab::new();
-    l.run(&["acc", "ls"], 0);
+    l.run(&["account", "list"], 0);
     let path = l.base.join(".relay-cache/profiles.json");
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(
@@ -337,7 +642,7 @@ fn cache_contains_no_identity_and_is_only_a_hint() {
 #[test]
 fn replacing_a_profile_invalidates_the_cache() {
     let l = Lab::new();
-    l.run(&["acc", "ls"], 0);
+    l.run(&["account", "list"], 0);
     fs::rename(l.profile(2), l.base.join(".older")).unwrap();
     fs::create_dir(l.profile(2)).unwrap();
     l.put("probes", "");
@@ -348,10 +653,10 @@ fn replacing_a_profile_invalidates_the_cache() {
 fn queue_reserves_only_the_pinned_slot() {
     let l = Lab::new();
     l.lock("", json!({"pinned_account":"2","queued_at":1}));
-    let rows = l.run(&["acc", "ls"], 0);
+    let rows = l.run(&["account", "list"], 0);
     assert!(rows.contains("RESERVED"));
-    l.run(&["2"], 1);
-    l.run(&["1"], 0);
+    l.run_pinned("2", &[], 1);
+    l.run_pinned("1", &[], 0);
     assert_eq!(l.activity("launches"), ["1"]);
 }
 #[test]
@@ -365,7 +670,7 @@ fn malformed_and_stale_locks_are_ignored() {
     ] {
         fs::write(l.locks.join(format!("{name}.json")), data).unwrap();
     }
-    assert!(!l.run(&["acc", "ls"], 0).contains("BUSY"));
+    assert!(!l.run(&["account", "list"], 0).contains("BUSY"));
     assert_eq!(l.count(), 4);
     l.run(&[], 0);
     assert!(!l.locks.join("2147483647.json").exists());
@@ -385,7 +690,7 @@ fn three_launchers_choose_distinct_profiles() {
         .map(|_| l.cmd(&[]).env("HOLD", "yes").spawn().unwrap())
         .collect();
     wait_for(|| l.activity("launches").len() == 3);
-    assert_eq!(l.run(&["acc", "ls"], 0).matches("BUSY").count(), 3);
+    assert_eq!(l.run(&["account", "list"], 0).matches("BUSY").count(), 3);
     l.run(&[], 1);
     l.put("release", "");
     for job in jobs {
@@ -399,9 +704,9 @@ fn three_launchers_choose_distinct_profiles() {
 #[test]
 fn login_clears_an_inherited_profile_and_invalidates_cache() {
     let l = Lab::new();
-    l.run(&["acc", "ls"], 0);
+    l.run(&["account", "list"], 0);
     run(
-        l.cmd(&["acc", "login", "1"])
+        l.cmd(&["account", "login", "1"])
             .env("CODEX_HOME", l.profile(3))
             .env("CLIENT_EXIT", "8"),
         8,
@@ -414,7 +719,7 @@ fn login_clears_an_inherited_profile_and_invalidates_cache() {
 fn daemon_restart_failure_has_the_right_exit_code() {
     let l = Lab::new();
     assert!(
-        run(l.cmd(&["acc", "login", "2"]).env("DAEMON_EXIT", "8"), 8)
+        run(l.cmd(&["account", "login", "2"]).env("DAEMON_EXIT", "8"), 8)
             .contains("daemon restart failed")
     );
     assert_eq!(l.activity("launches"), ["2", "2"]);
@@ -427,7 +732,7 @@ fn incomplete_signup_can_be_retried() {
     l.put(".codex/config.toml", "settings");
     assert!(
         run(
-            l.cmd(&["acc", "add", "work", "--device-auth"])
+            l.cmd(&["account", "add", "work", "--device-auth"])
                 .env("CLIENT_EXIT", "7"),
             7
         )
@@ -435,7 +740,7 @@ fn incomplete_signup_can_be_retried() {
     );
     assert!(!l.base.join("work").exists());
     assert_eq!(fs::read_dir(l.base.join(".archive")).unwrap().count(), 1);
-    l.run(&["acc", "add", "work"], 0);
+    l.run(&["account", "add", "work"], 0);
     assert_eq!(
         fs::read_link(l.base.join("work/config.toml")).unwrap(),
         l.profile(1).join("config.toml")
@@ -445,7 +750,7 @@ fn incomplete_signup_can_be_retried() {
 #[test]
 fn add_opens_one_incognito_window_for_the_new_profile() {
     let l = Lab::new();
-    let out = l.run(&["acc", "add", "4"], 0);
+    let out = l.run(&["account", "add", "4"], 0);
     assert!(out.contains("Signed in to account 4"));
     assert!(!out.contains("state=fixture"));
     assert_eq!(l.activity("signins"), ["4"]);
@@ -474,7 +779,7 @@ fn failed_sign_in_does_not_launch_a_regular_browser_or_keep_a_profile() {
         ("OPEN_EXIT", "1", 1),
     ] {
         let l = Lab::new();
-        let out = run(l.cmd(&["acc", "add", "work"]).env(key, value), 1);
+        let out = run(l.cmd(&["account", "add", "work"]).env(key, value), 1);
         assert!(!out.contains("private details") && !out.contains("https://"));
         let args = l.activity("browser");
         assert_eq!(args.len(), 7 * attempts);
@@ -495,10 +800,10 @@ fn explicit_login_methods_and_existing_profiles_use_the_native_cli() {
         ("test", "--with-api-key"),
         ("dev", "--with-access-token"),
     ] {
-        l.run(&["acc", "add", name, flag], 0);
+        l.run(&["account", "add", name, flag], 0);
         assert_eq!(&l.argv(name)[1..], ["login", flag]);
     }
-    run(l.cmd(&["acc", "login", "2"]).env("CLIENT_EXIT", "7"), 7);
+    run(l.cmd(&["account", "login", "2"]).env("CLIENT_EXIT", "7"), 7);
     assert_eq!(&l.argv("2")[1..], ["login"]);
     assert!(l.activity("signins").is_empty());
     assert!(l.activity("browser").is_empty());
@@ -509,7 +814,7 @@ fn keep_profile_specific_configuration() {
     l.settings(json!({"share_config":true}));
     l.put(".codex/config.toml", "default");
     l.put(".codex-accounts/1/config.toml", "custom");
-    l.run(&["2"], 0);
+    l.run_pinned("2", &[], 0);
     assert_eq!(read(l.profile(2).join("config.toml")), "custom");
 }
 #[test]
@@ -517,13 +822,16 @@ fn archive_moves_the_entire_profile_only_when_idle() {
     let l = Lab::new();
     l.put(".codex-accounts/1/keep", "contents");
     let lock = l.lock("2", json!({}));
-    for args in [&["acc", "rm", "--force", "2"][..], &["acc", "login", "2"]] {
+    for args in [
+        &["account", "archive", "--force", "2"][..],
+        &["account", "login", "2"],
+    ] {
         assert!(l.run(args, 2).contains("busy"));
     }
     fs::remove_file(lock).unwrap();
-    assert!(l.run(&["acc", "rm", "2"], 0).contains("Cancelled"));
+    assert!(l.run(&["account", "archive", "2"], 0).contains("Cancelled"));
     assert!(l.profile(2).is_dir());
-    l.run(&["acc", "rm", "-f", "2"], 0);
+    l.run(&["account", "archive", "-f", "2"], 0);
     let dir = fs::read_dir(l.base.join(".archive"))
         .unwrap()
         .next()
@@ -537,7 +845,7 @@ fn archive_moves_the_entire_profile_only_when_idle() {
 fn archive_rejects_profile_replaced_during_confirmation() {
     let l = Lab::new();
     let mut p = l
-        .cmd(&["acc", "rm", "2"])
+        .cmd(&["account", "archive", "2"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -556,7 +864,7 @@ fn archive_rejects_profile_replaced_during_confirmation() {
 fn archive_does_not_follow_links() {
     let l = Lab::new();
     symlink(&l.web, l.base.join("linked")).unwrap();
-    l.run(&["acc", "rm", "-f", "linked"], 2);
+    l.run(&["account", "archive", "-f", "linked"], 2);
     assert!(l.base.join("linked").is_symlink() && l.web.is_dir());
 }
 
@@ -566,8 +874,8 @@ fn profile_case_cannot_hide_an_active_window() {
     let dir = l.base.join("Work");
     fs::create_dir(&dir).unwrap();
     l.lock("Work", json!({}));
-    for action in [&["login", "work"][..], &["rm", "-f", "work"]] {
-        l.run(&[&["acc"][..], action].concat(), 2);
+    for action in [&["login", "work"][..], &["archive", "-f", "work"]] {
+        l.run(&[&["account"][..], action].concat(), 2);
         assert!(dir.is_dir());
     }
     assert!(l.activity("launches").is_empty());
@@ -589,11 +897,11 @@ fn archive_stops_the_selected_daemon_only_after_confirming_idle() {
     let daemon = l.profile(2).join("app-server-daemon");
     fs::create_dir(&daemon).unwrap();
     let lock = l.lock("2", json!({}));
-    l.run(&["acc", "rm", "--force", "2"], 2);
+    l.run(&["account", "archive", "--force", "2"], 2);
     fs::remove_file(lock).unwrap();
-    l.run(&["acc", "rm", "2"], 0);
+    l.run(&["account", "archive", "2"], 0);
     assert!(l.activity("launches").is_empty());
-    let args = &["acc", "rm", "-f", "2"];
+    let args = &["account", "archive", "-f", "2"];
     assert!(run(l.cmd(args).env("DAEMON_EXIT", "1"), 1).contains("Profile kept"));
     assert!(daemon.exists() && !l.base.join(".archive").exists());
     fs::write(
@@ -611,7 +919,10 @@ fn archive_stops_the_selected_daemon_only_after_confirming_idle() {
 fn archive_rejects_redirected_daemon_directory() {
     let l = Lab::new();
     symlink(l.profile(3), l.profile(2).join("app-server-daemon")).unwrap();
-    assert!(l.run(&["acc", "rm", "-f", "2"], 1).contains("Profile kept"));
+    assert!(
+        l.run(&["account", "archive", "-f", "2"], 1)
+            .contains("Profile kept")
+    );
     assert!(l.profile(2).exists() && l.profile(3).exists());
     assert!(l.activity("launches").is_empty());
 }
@@ -620,18 +931,17 @@ fn archive_rejects_redirected_daemon_directory() {
 fn demo_modes_are_offline_even_with_redirected_output_or_a_typo() {
     let l = Lab::new();
     l.put(SETTINGS, "invalid");
-    let quick = l.run(&["--demo"], 0);
-    let full = l.run(&["--demo", "queue"], 0);
+    let quick = l.run(&["demo"], 0);
+    let full = l.run(&["demo", "queue"], 0);
     for text in [&quick, &full] {
-        assert!(text.contains("checking accounts") && text.contains("switching  2 → 3"));
-        assert!(!text.contains('\x1b'));
+        assert!(text.contains("Checking accounts") && text.contains("Switching accounts · 2 → 3"));
+        assert!(!text.contains('\x1b') && !text.contains("no-sleep"));
     }
-    assert!(!quick.contains("in queue") && full.contains("in queue"));
-    assert!(
-        l.run(&["--demo", "wrong"], 2)
-            .contains("--demo [start | queue]")
-    );
-    let start = l.run(&["--demo", "start"], 0);
-    assert!(start.contains("account 12 selected") && !start.contains("switching"));
+    assert!(!quick.contains("Waiting") && full.contains("Waiting for an account"));
+    for args in [&["demo", "wrong"][..], &["demo", "start", "extra"]] {
+        assert!(l.run(args, 2).contains("demo [start | queue]"));
+    }
+    let start = l.run(&["demo", "start"], 0);
+    assert!(start.contains("Account 12 selected") && !start.contains("Switching"));
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }

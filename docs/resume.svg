@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="938" height="414" viewBox="0 0 938 414" role="img" aria-labelledby="title desc">
-  <title id="title">codex web resume</title>
+  <title id="title">codex-relay -C web resume</title>
   <desc id="desc">Sample conversations in web. Night Train #3 is selected on account 3. The earlier parts are on accounts 2 and 4.</desc>
   <style>
     text { font-family: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 21px; fill: #c0caf5; white-space: pre }
@@ -11,7 +11,7 @@
   <circle cx="28" cy="27" r="7" fill="#ff605c"/>
   <circle cx="51" cy="27" r="7" fill="#ffbd44"/>
   <circle cx="74" cy="27" r="7" fill="#00ca4e"/>
-  <text class="caption" x="469" y="33">codex web resume</text>
+  <text class="caption" x="469" y="33">codex-relay -C web resume</text>
   <path d="M2 52 H936" stroke="#2a2a37"/>
   <g xml:space="preserve">
     <text x="30" y="93" font-weight="700">Conversations  ·  web  ·  1/4</text>
@@ -23,6 +23,6 @@
     <text x="30" y="258">  08 May 16:08    2  Night Train #1</text>
     <text x="30" y="315">Acc 3  ·  2026-05-08 19:42  ·  33333333-0000  ·  Chat 3 of 3</text>
     <text x="30" y="348">Night Train #3  ·  Accounts  2 → 4 → 3</text>
-    <text x="30" y="381" class="muted">↑↓ choose  Enter resume  / search  n rename  r refresh  q quit</text>
+    <text x="30" y="381" class="muted">↑↓ choose  Enter resume  / search  r refresh  q quit</text>
   </g>
 </svg>

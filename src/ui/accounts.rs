@@ -159,7 +159,7 @@ impl Account {
             }
         };
         let note = match row.status {
-            State::Login => format!("Sign in with codex acc login {name}"),
+            State::Login => format!("Sign in with codex-relay account login {name}"),
             State::Api => "API key profile. Subscription limits do not apply.".into(),
             State::Timeout => "The limit check timed out. Try again.".into(),
             State::Error => "Could not fetch rate limits. Try again.".into(),

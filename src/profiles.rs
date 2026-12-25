@@ -112,7 +112,8 @@ impl App {
         if matches!(word, "" | "1" | "default") {
             if self.config.exclude_default {
                 invalid!(
-                    "Account 1 is excluded from Relay. Choose another profile with codex acc ls."
+                    "Account 1 (~/.codex) is excluded from Relay. Its number stays reserved. \
+                     To bring it back, set \"exclude_default\": false in ~/.config/codex-relay/config.json."
                 )
             }
             return Ok(Profile {
@@ -121,8 +122,7 @@ impl App {
                 is_default: true,
             });
         }
-        if !config::name(word) || config::reserved(word) || self.config.projects.contains_key(word)
-        {
+        if !config::name(word) || config::reserved(word) {
             invalid!("Invalid or reserved account name: '{word}'.")
         }
         let folder = if config::digits(word) {
@@ -175,7 +175,7 @@ impl App {
             } else {
                 id
             };
-            if !config::reserved(&name) && !self.config.projects.contains_key(&name) {
+            if !config::reserved(&name) {
                 list.push(Profile {
                     name,
                     dir: entry.path(),
@@ -188,35 +188,16 @@ impl App {
     }
 }
 
-const HELP: &str = "Codex Relay
-  codex                    Start in the current folder
-  codex --title \"Name\"     Start a new named chat
-  codex resume             Browse this project's conversations
-  codex resume <ID>        Open a specific conversation
-  codex resume \"Name\"      Open the latest chat in a named chain
-  codex 2                  Start with account 2
-  codex <project>          Start in a configured project folder
-  codex --demo             Preview a switch offline
-  codex --demo start       Preview account selection offline
-  codex --demo queue       Include the wait for an available account
-  codex --relay-version    Show the installed Relay version
+const HELP: &str = "Codex Relay accounts
 
-A ready account is selected automatically. If none is ready, press y to wait
-or Enter to exit. Project shortcuts live in ~/.config/codex-relay/config.json.
+  codex-relay account list                 Show limits and open windows
+  codex-relay account add <name>           Sign in via Chrome Incognito
+  codex-relay account login <name>         Sign in again
+  codex-relay account login <name> status  Check the saved sign-in
+  codex-relay account archive <name>       Archive a profile and its history
 
-Accounts
-  codex acc ls             Show limits and open windows
-  codex acc bind           Reserve an account for exec in this folder
-  codex acc unbind         Release this folder's idle reservation
-  codex acc bindings       List reserved folders and accounts as JSON
-  codex acc add <name>     Create a profile and sign in via Chrome Incognito
-  codex acc login <name>   Sign in to an existing profile
-  codex acc rm <name>      Archive an idle profile and its history
-
-Mac
-  codex nosleep            Keep this Mac awake until switched off
-  codex nosleep off        Restore normal sleep
-  codex nosleep status     Show sleep settings and open windows";
+Account 1 uses ~/.codex. The other profiles live in ~/.codex-accounts.
+Run codex-relay --help for chat, demo and sleep commands.";
 
 fn archive(p: &Profile, base: &Path, tag: &str) -> Result<PathBuf> {
     let dir = base.join(".archive");
@@ -266,61 +247,89 @@ fn confirm_archive(name: &str) -> Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
-    let action = args.first().map_or("help", String::as_str);
-    if matches!(action, "help" | "-h" | "--help") {
+pub fn help(args: &[String]) -> Result<i32> {
+    let Some(action) = args.first() else {
         writeln!(io::stdout(), "{HELP}")?;
         return Ok(0);
-    }
-    let mut rest = &args[1..];
-    if matches!(action, "bind" | "unbind" | "bindings") {
-        return crate::bindings::manage(app, action, rest);
-    }
-    if action == "ls" {
-        if matches!(rest.first().map(String::as_str), Some("--accounts-dir")) && rest.len() >= 2 {
-            app.base = runtime::resolve(Path::new(&rest[1]), &std::env::current_dir()?);
-            app.locks = app.base.join(".relay-locks");
-            rest = &rest[2..];
+    };
+    let usage = match action.as_str() {
+        "list" => {
+            "list [--accounts-dir <folder>]
+
+Browse limits and open sessions. Tab switches views. Enter opens details.
+Press w for reset dates, r to refresh and q to quit."
         }
-        if rest.len() == 1 && matches!(&*rest[0], "-h" | "--help") {
-            writeln!(
-                io::stdout(),
-                "usage: codex acc ls [-h]\n\nBrowse limits and open sessions.\nTab switches views. Enter opens details. Press w for reset dates, r to refresh and q to quit."
-            )?;
-            return Ok(0);
+        "add" => {
+            "add <name> [OPTIONS]
+
+Sign in via Chrome Incognito, or choose a sign-in method.
+  --device-auth        Use a device code
+  --with-api-key       Read an API key from stdin
+  --with-access-token  Read an access token from stdin"
         }
-        if !rest.is_empty() {
-            invalid!("usage: codex acc ls [-h]")
+        "login" => {
+            "login <name> [OPTIONS | status]\n\nSign in again or check the saved sign-in with status."
         }
-        return ui::accounts::show(app);
+        "archive" => {
+            "archive [-f | --force] <name>
+
+Move an idle profile and its history to the local archive.
+Use --force to skip confirmation. Account 1 cannot be archived."
+        }
+        "bind" => {
+            "bind [[--released] <previous-account>]
+
+Reserve a profile for this workspace. Use --released only after an explicit release."
+        }
+        "unbind" => "unbind\nRelease this workspace's idle profile.",
+        "bindings" => "bindings\nList workspace reservations as JSON.",
+        _ => invalid!("Unknown account command '{action}'. Run codex-relay account --help."),
+    };
+    writeln!(io::stdout(), "Usage: codex-relay account {usage}")?;
+    Ok(0)
+}
+
+pub fn manage(args: &[String]) -> Result<i32> {
+    let Some((action, mut rest)) = args.split_first() else {
+        return help(&[]);
+    };
+    let action = action.as_str();
+    if action == "help" {
+        return help(rest);
     }
-    if !matches!(action, "add" | "rm" | "login") {
-        invalid!("Unknown account command '{action}'. Run codex acc help.")
+    if matches!(action, "-h" | "--help") {
+        return help(&[]);
     }
     if rest.iter().any(|s| matches!(s.as_str(), "-h" | "--help"))
+        || rest == ["help"]
         || rest.get(1).is_some_and(|s| s == "help")
     {
-        let usage = match action {
-            "add" => {
-                "add <name> [--device-auth | --with-api-key | --with-access-token]\nSign in via Chrome Incognito unless another method is specified."
-            }
-            "login" => {
-                "login <name> [login options | status]\nSign in again or check the existing sign-in."
-            }
-            _ => {
-                "rm [-f | --force] <name>\nArchive an idle profile. Use --force to skip confirmation."
-            }
-        };
-        writeln!(io::stdout(), "usage: codex acc {usage}")?;
-        return Ok(0);
+        return help(&args[..1]);
+    }
+    let mut base = crate::args::accounts_dir();
+    if matches!(action, "bind" | "unbind" | "bindings") {
+        return crate::bindings::manage(&App::new(base)?, action, rest);
+    }
+    if action == "list" {
+        if matches!(rest.first().map(String::as_str), Some("--accounts-dir")) && rest.len() >= 2 {
+            base = runtime::resolve(Path::new(&rest[1]), &std::env::current_dir()?);
+            rest = &rest[2..];
+        }
+        if !rest.is_empty() {
+            invalid!("Usage: codex-relay account list [--accounts-dir <folder>]")
+        }
+        return ui::accounts::show(&App::new(base)?);
+    }
+    if !matches!(action, "add" | "archive" | "login") {
+        invalid!("Unknown account command '{action}'. Run codex-relay account --help.")
     }
     let force =
-        action == "rm" && matches!(rest.first().map(String::as_str), Some("-f" | "--force"));
+        action == "archive" && matches!(rest.first().map(String::as_str), Some("-f" | "--force"));
     if force {
         rest = &rest[1..];
     }
-    if rest.is_empty() || action == "rm" && rest.len() != 1 {
-        invalid!("Usage: codex acc {action} <name>")
+    if rest.is_empty() || action == "archive" && rest.len() != 1 {
+        invalid!("Usage: codex-relay account {action} <name>")
     }
     let options = &rest[1..];
     if action == "add"
@@ -332,12 +341,21 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
             )
         })
     {
-        invalid!("Choose a sign-in method. Run codex acc add --help.")
+        invalid!("Choose a sign-in method. Run codex-relay account add --help.")
     }
+    let app = &App::new(base)?;
     let p = app.resolve(&rest[0])?;
     let name = &p.name;
-    if p.is_default && action != "login" {
-        invalid!("Account 1 is the default profile. Use codex acc login 1 to sign in.")
+    if p.is_default && action == "add" {
+        invalid!(
+            "Account 1 already uses ~/.codex. Check its sign-in with codex-relay account login 1 status."
+        )
+    }
+    if p.is_default && action == "archive" {
+        invalid!(
+            "Relay cannot archive ~/.codex. To hide account 1 and keep its chats, \
+             set \"exclude_default\": true in ~/.config/codex-relay/config.json."
+        )
     }
     // On a case-insensitive volume, a different spelling can open the same
     // directory while missing its reservation in the name-keyed busy map.
@@ -346,7 +364,7 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         && p.exists()
         && !app.catalog()?.iter().any(|entry| entry.name == *name)
     {
-        invalid!("Check the spelling of account '{name}'. Run codex acc ls.")
+        invalid!("Check the spelling of account '{name}'. Run codex-relay account list.")
     }
     if action == "login" && options == ["status"] {
         if !p.exists() {
@@ -363,7 +381,7 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
             invalid!("This profile is a link. No changes were made.")
         }
         if action == "add" && p.dir.exists() {
-            invalid!("Account '{name}' already exists. Use codex acc login {name}.")
+            invalid!("Account '{name}' already exists. Use codex-relay account login {name}.")
         }
         if action != "add" && !p.exists() {
             invalid!("Account '{name}' not found.")
@@ -377,7 +395,7 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         Ok(())
     };
     let mut original = None;
-    if action == "rm" && !force {
+    if action == "archive" && !force {
         check(&external()?)?;
         original = Some(identity(&p)?);
         if !confirm_archive(name)? {
@@ -391,7 +409,7 @@ pub fn manage(app: &mut App, args: &[String]) -> Result<i32> {
         let _lock = runtime::mutex(&app.locks, ".select.lock")?;
         runtime::check()?;
         check(&active)?;
-        if action == "rm" {
+        if action == "archive" {
             let before = identity(&p)?;
             if original.is_some_and(|old| old != before) {
                 invalid!("The profile changed during confirmation. Try again.")

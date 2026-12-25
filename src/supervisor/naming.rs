@@ -35,20 +35,15 @@ impl Plan {
         if native
             || cli.remote()
             || !matches!(cli.command.as_str(), "" | "resume")
-            || (!app.config.english_titles && cli.title.is_none())
+            || !app.config.english_titles
         {
             return Self::None;
         }
         let Some(item) = source else {
-            return match &cli.title {
-                Some(title) => {
-                    Self::fixed(title.strip_suffix(" #1").unwrap_or(title), 1, String::new())
-                }
-                None => Self::Suggest(1),
-            };
+            return Self::Suggest(1);
         };
         // An ID lookup or a live limit event skips the picker. Resolve the
-        // current chain now, including any name changed in a second terminal.
+        // current chain and its latest part before naming the continuation.
         let chain = sessions::browse(app, Some(&item.cwd), "")
             .ok()
             .and_then(|rows| {
@@ -59,20 +54,14 @@ impl Plan {
             .unwrap_or_else(|| item.chain.clone());
         let part = chain.last.max(1) + 1;
         if chain.reusable() {
-            Self::fixed(&chain.name, part, chain.root)
-        } else if let Some(name) = &cli.title {
-            Self::fixed(name, part, chain.root)
+            Self::Fixed {
+                name: chain.name,
+                part,
+                root: chain.root,
+                since: None,
+            }
         } else {
             Self::Suggest(part)
-        }
-    }
-
-    fn fixed(name: &str, part: usize, root: String) -> Self {
-        Self::Fixed {
-            name: name.into(),
-            root,
-            part,
-            since: None,
         }
     }
 
@@ -137,20 +126,7 @@ impl Plan {
             return;
         }
         let title = format!("{name} #{part}");
-        // Save an explicit --title locally too. Inherited names are already
-        // recoverable from the chain even if the CLI lacks thread/name/set.
-        if *part == 1 {
-            let chain = Chain {
-                root: row.id.clone(),
-                part: 1,
-                ..Chain::default()
-            };
-            if chain.rename(&launch.app.base, name).is_err() {
-                eprintln!("Relay could not save the local chat name.");
-            }
-        } else if !root.is_empty()
-            && Chain::remember(&launch.app.base, &row.id, root, *part).is_err()
-        {
+        if !root.is_empty() && Chain::remember(&launch.app.base, &row.id, root, *part).is_err() {
             eprintln!("Relay could not save the continuation number.");
         }
         if set_native(launch.app, launch.profile, &row.id, &title).is_err() {

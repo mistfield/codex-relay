@@ -65,7 +65,7 @@ impl Launch<'_> {
         let mut cmd = Command::new(&self.app.binary);
         self.profile.configure(&mut cmd);
         cmd.args(argv).current_dir(self.cwd);
-        let _handoff = hud.before_client(&self.profile.name);
+        let _handoff = hud.before_client();
         runtime::check()?;
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
@@ -75,7 +75,6 @@ impl Launch<'_> {
         let mut watching = true;
         loop {
             let finished = child.try_wait()?.is_some();
-            hud.settle_title(finished);
             if runtime::signal() != 0 {
                 if !finished {
                     runtime::terminate(&mut child, Duration::from_secs(3));
@@ -130,7 +129,6 @@ impl Launch<'_> {
             }
         }
         let code = runtime::code(child.wait()?);
-        hud.settle_title(true);
         drain.clear_notice(hud, &self.profile.name);
         drop(saved);
         if (interrupted || hit && code != 0) && hud.enabled {
@@ -204,11 +202,8 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     let mut live = false;
     let mut pending = cli.requests.first().map_or("", String::as_str);
     let mut images = cli.image_flags.as_slice();
-    if hud.enabled {
-        hud.awake = power::active();
-        if !cli.remote() && matches!(cli.command.as_str(), "" | "resume") {
-            hud.begin(auto);
-        }
+    if !cli.remote() && matches!(cli.command.as_str(), "" | "resume") {
+        hud.begin();
     }
     loop {
         let started = previous.is_some();
@@ -305,10 +300,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             && auto
             && let Some(protection) = &mut protection
         {
-            protection.start(&mut hud);
-            if source.is_some() && !native && !hud.visible() {
-                hud.switching(from, name);
-            }
+            protection.start(&mut hud, app.config.preauthorize_sleep_restore);
         }
         let client = Launch {
             app,
@@ -325,6 +317,19 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         naming.configure(&mut argv, cli, profile, &cwd);
         let result = client.run(argv, &mut hud, naming)?;
         let Some(saved) = result.limit else {
+            // Clear only a completed local full-screen chat, never an error,
+            // cancellation, account handoff, inline transcript or batch job.
+            if result.code == 0
+                && app.config.clean_exit
+                && hud.enabled
+                && !cli.remote()
+                && !cli.keys.contains("--no-alt-screen")
+            {
+                ui::clear_viewport();
+                if let Some(session) = &mut protection {
+                    session.clean_exit = true;
+                }
+            }
             return Ok(result.code);
         };
         if bound {
@@ -355,7 +360,9 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         probe::invalidate(app)?;
         cli.check_transfer()?;
         if !app.config.share_history {
-            anyhow::bail!("Usage limit reached. Conversation saved. Use codex resume to return.")
+            anyhow::bail!(
+                "Usage limit reached. Conversation saved. Use codex-relay resume to return."
+            )
         }
         if !result.missing_request {
             pending = "";
@@ -371,9 +378,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         previous = Some(name.to_owned());
         let reset = chosen.primary.and_then(|w| w.reset()).unwrap_or(0.);
         exhausted.insert(name.to_owned(), reset.max(now() + 120.));
-        if hud.enabled {
-            hud.awake = power::active();
-        } else if !io::stderr().is_terminal() {
+        if !io::stderr().is_terminal() {
             eprintln!("Usage limit on account {name}. Conversation saved.");
         }
         hud.after_limit(runtime::env_secs("CODEX_RELAY_GRACE_SEC", 2.));

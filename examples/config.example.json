@@ -1,9 +1,7 @@
 {
-  "projects": {
-    "web": "~/Projects/website",
-    "api": "~/Projects/service"
-  },
   "auto_no_sleep": false,
+  "preauthorize_sleep_restore": false,
+  "clean_exit": false,
   "english_titles": false,
   "exclude_default": false,
   "share_config": false,

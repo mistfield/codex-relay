@@ -110,8 +110,15 @@ pub fn run(dir: &Path) -> Result<()> {
     let mut samples = Readings::default();
     let mut closed_at = None;
     let mut disabled_at = None;
+    let mut check_clients = Instant::now() + Duration::from_secs(15);
     while runtime::signal() == 0 && super::pid(&file) == Some(process::id() as i32) {
         let at = Instant::now();
+        if at >= check_clients {
+            if super::deferred::recover(dir) {
+                break;
+            }
+            check_clients = at + Duration::from_secs(15);
+        }
         if state() != Some(true) {
             if disabled_at.get_or_insert(at).elapsed() >= grace {
                 break;

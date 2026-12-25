@@ -34,10 +34,9 @@ fn latest_in_chat_selection_replaces_stale_launch_flags() {
             denial(),
         ],
     );
-    l.run(
+    l.run_pinned(
+        "1",
         &[
-            "1",
-            "web",
             "--model=gpt-old",
             "-c",
             "model_reasoning_effort=persistent",
@@ -87,7 +86,7 @@ fn native_and_new_chat_restore_only_the_requested_conversation() {
             SID1
         ]
     );
-    l.run(&["2", "resume", SID2], 0);
+    l.run_pinned("2", &["resume", SID2], 0);
     assert_eq!(
         &l.argv("2")[1..5],
         [
@@ -97,7 +96,7 @@ fn native_and_new_chat_restore_only_the_requested_conversation() {
             r#"model_reasoning_effort="persistent""#
         ]
     );
-    l.run(&["3", "resume", SID1, "-i", "input.png", "--", "text"], 0);
+    l.run_pinned("3", &["resume", SID1, "-i", "input.png", "--", "text"], 0);
     let args = l.argv("3");
     assert_eq!(
         &args[1..8],
@@ -113,7 +112,7 @@ fn native_and_new_chat_restore_only_the_requested_conversation() {
     );
     assert!(args.last().unwrap().ends_with("text"));
     assert_eq!(old, read(l.profile(1).join("config.toml")));
-    l.run(&["1", "web"], 0);
+    l.run_pinned("1", &[], 0);
     assert_eq!(l.argv("1").len(), 1);
 }
 
@@ -122,9 +121,9 @@ fn explicit_overrides_apply_per_field_and_profiles_are_respected() {
     let l = Lab::new();
     l.shared();
     conversation(&l, SID1, "low");
-    l.run(
+    l.run_pinned(
+        "2",
         &[
-            "2",
             "resume",
             SID1,
             "--model=custom",
@@ -288,14 +287,9 @@ fn explicit_local_provider_keeps_its_original_flags() {
             denial(),
         ],
     );
-    l.run(
-        &[
-            "1",
-            "web",
-            "--oss",
-            "--model=local",
-            "--local-provider=ollama",
-        ],
+    l.run_pinned(
+        "1",
+        &["--oss", "--model=local", "--local-provider=ollama"],
         0,
     );
     let args = l.argv("2");

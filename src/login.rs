@@ -43,7 +43,7 @@ pub fn incognito(cmd: &mut Command, name: &str) -> Result<()> {
     let result = &start["result"];
     ensure!(
         start["error"].is_null() && result["type"] == "chatgpt",
-        "Codex could not start ChatGPT sign-in. Try codex acc add {name} --device-auth."
+        "Codex could not start ChatGPT sign-in. Try codex-relay account add {name} --device-auth."
     );
     let id = result["loginId"]
         .as_str()
@@ -54,7 +54,7 @@ pub fn incognito(cmd: &mut Command, name: &str) -> Result<()> {
             .as_str()
             .context("Missing Codex sign-in URL")?;
         open_incognito(url).with_context(|| {
-            format!("Chrome Incognito sign-in unavailable. Try codex acc add {name} --device-auth.")
+            format!("Chrome Incognito sign-in unavailable. Try codex-relay account add {name} --device-auth.")
         })?;
         eprintln!(
             "Finish signing in to account {name} in Chrome Incognito. Press Ctrl+C to cancel."

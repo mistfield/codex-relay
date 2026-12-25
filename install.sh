@@ -1,5 +1,5 @@
 #!/bin/zsh -f
-# Install one executable and an optional zsh function. Never edit .zshrc or codex.
+# Install one standalone executable. Never edit .zshrc or the original codex.
 emulate -L zsh
 set -euo pipefail
 umask 077
@@ -8,24 +8,46 @@ root=${0:A:h}
 bin="$HOME/.local/bin"
 lib="$HOME/.local/lib/codex-relay"
 action=${1:-install}
-relay_files=(codex-relay codex-acc-ls codex-nosleep codex-relay.zsh)
+link="$bin/codex-relay"
+target="$lib/codex-relay"
 die() { print -u2 -r -- "$*"; exit 2 }
-target_for() {
-  if [[ "$1" == codex-relay.zsh ]]; then print -r -- "$lib/$1"
-  else print -r -- "$lib/codex-relay"
-  fi
-}
 points_to() { [[ -L "$1" && "$(/usr/bin/readlink "$1")" == "$2" ]] }
 legacy_link() {
   local src="$root/bin/$1"
-  if [[ $1 == codex-relay.zsh ]]; then src="$root/shell/$1"; fi
+  if [[ "$1" == codex-relay.zsh ]]; then src="$root/shell/$1"; fi
   points_to "$bin/$1" "$src"
 }
-fingerprint() { (cd "$1" && /usr/bin/shasum -a 256 codex-relay codex-relay.zsh) }
+# Remove only links previously created by Relay. Other files belong to the user.
+retire_helpers() {
+  local name
+  for name in codex-acc-ls codex-nosleep; do
+    if points_to "$bin/$name" "$target" || legacy_link "$name"; then
+      /bin/rm "$bin/$name"
+    fi
+  done
+  if points_to "$bin/codex-relay.zsh" "$lib/codex-relay.zsh" || legacy_link codex-relay.zsh; then
+    /bin/rm "$bin/codex-relay.zsh"
+  fi
+  if legacy_link codex-tile; then /bin/rm "$bin/codex-tile"; fi
+}
+fingerprint() {
+  (
+    cd "$1" || exit 1
+    local files=(codex-relay)
+    # Version 1.4 and earlier listed both files in the same manifest.
+    if [[ -e codex-relay.zsh || -L codex-relay.zsh ]]; then
+      [[ -f codex-relay.zsh && ! -L codex-relay.zsh ]] || exit 1
+      files+=(codex-relay.zsh)
+    fi
+    /usr/bin/shasum -a 256 $files
+  )
+}
 verify() {
-  [[ -f "$lib/.installed" && ! -L "$lib/.installed" && -x "$lib/codex-relay" &&
-     -f "$lib/codex-relay.zsh" && ! -L "$lib/codex-relay" && ! -L "$lib/codex-relay.zsh" &&
-     "$(fingerprint "$lib")" == "$(<"$lib/.installed")" ]]
+  local actual
+  [[ -f "$lib/.installed" && ! -L "$lib/.installed" && -f "$target" &&
+     -x "$target" && ! -L "$target" ]] || return 1
+  actual=$(fingerprint "$lib") || return 1
+  [[ -n "$actual" && "$actual" == "$(<"$lib/.installed")" ]]
 }
 
 [[ -n "$HOME" && "$HOME" == /* && "$HOME" != / ]] || die 'A home directory is required.'
@@ -37,14 +59,11 @@ esac
 [[ ! -L "$lib" ]] || die "Unexpected link at $lib. No files changed."
 
 if [[ "$action" == uninstall ]]; then
-  for name in $relay_files; do
-    if points_to "$bin/$name" "$(target_for "$name")" || legacy_link "$name"; then
-      /bin/rm "$bin/$name"
-    fi
-  done
-  if legacy_link codex-tile; then /bin/rm "$bin/codex-tile"; fi
+  if points_to "$link" "$target" || legacy_link codex-relay; then /bin/rm "$link"; fi
+  retire_helpers
   if verify; then
-    /bin/rm "$lib/codex-relay" "$lib/codex-relay.zsh" "$lib/.installed"
+    if [[ -f "$lib/codex-relay.zsh" ]]; then /bin/rm "$lib/codex-relay.zsh"; fi
+    /bin/rm "$target" "$lib/.installed"
     /bin/rmdir "$lib" 2>/dev/null || true
   elif [[ -e "$lib" ]]; then
     print -u2 -r -- "Kept modified files at $lib."
@@ -53,19 +72,17 @@ if [[ "$action" == uninstall ]]; then
   exit 0
 fi
 
-# Check every destination, including broken links, before the first write.
-for name in $relay_files; do
-  if points_to "$bin/$name" "$(target_for "$name")"; then continue; fi
-  [[ "$action" != check ]] || die "Incorrect or missing link at $bin/$name."
-  if [[ -e "$bin/$name" || -L "$bin/$name" ]]; then
-    legacy_link "$name" || die "Already exists: $bin/$name. No files changed."
+if ! points_to "$link" "$target"; then
+  [[ "$action" != check ]] || die "Incorrect or missing link at $link."
+  if [[ -e "$link" || -L "$link" ]]; then
+    legacy_link codex-relay || die "Already exists: $link. No files changed."
   fi
-done
+fi
 if [[ -e "$lib" || "$action" == check ]]; then
   verify || die "Missing or modified files at $lib. No files changed."
 fi
 if [[ "$action" == check ]]; then
-  "$bin/codex-relay" --relay-version
+  "$link" --relay-version
   print 'All Relay files and links verified.'
   exit 0
 fi
@@ -75,28 +92,23 @@ if [[ "$action" != --no-build ]]; then
   cargo build --release --locked --target-dir "$root/target"
 fi
 exe="$root/target/release/codex-relay"
-[[ -x "$exe" && -f "$root/shell/codex-relay.zsh" ]] || die 'Missing binary or zsh integration.'
+[[ -x "$exe" ]] || die 'Missing Relay binary.'
 "$exe" --relay-version
 /bin/mkdir -p "$bin" "$lib"
 stage=$(/usr/bin/mktemp -d "$lib/.install.XXXXXXXX")
-trap '/bin/rm -f "$stage/codex-relay" "$stage/codex-relay.zsh" "$stage/.installed" "$stage/link"; /bin/rmdir "$stage" 2>/dev/null || true' EXIT
+trap '/bin/rm -f "$stage/codex-relay" "$stage/.installed" "$stage/link"; /bin/rmdir "$stage" 2>/dev/null || true' EXIT
 /usr/bin/install -m 755 "$exe" "$stage/codex-relay"
-/usr/bin/install -m 644 "$root/shell/codex-relay.zsh" "$stage/codex-relay.zsh"
 fingerprint "$stage" > "$stage/.installed"
-# Rename over the previous executable. Already running clients keep their image.
-for name in codex-relay.zsh codex-relay .installed; do
-  /bin/mv -f "$stage/$name" "$lib/$name"
-done
-for name in $relay_files; do
-  dest=$(target_for "$name")
-  if points_to "$bin/$name" "$dest"; then continue; fi
-  if legacy_link "$name"; then
-    /bin/ln -s "$dest" "$stage/link"
-    /bin/mv -fh "$stage/link" "$bin/$name"
-  else
-    /bin/ln -s "$dest" "$bin/$name"
-  fi
-done
-if legacy_link codex-tile; then /bin/rm "$bin/codex-tile"; fi
-print 'Installed. To enable Relay in zsh, run'
-print '  source "$HOME/.local/bin/codex-relay.zsh"'
+# Existing processes keep their previous image. Remove the verified old
+# shell integration before switching the manifest to the standalone format.
+retire_helpers
+if [[ -f "$lib/codex-relay.zsh" ]]; then /bin/rm "$lib/codex-relay.zsh"; fi
+/bin/mv -f "$stage/codex-relay" "$target"
+/bin/mv -f "$stage/.installed" "$lib/.installed"
+if legacy_link codex-relay; then
+  /bin/ln -s "$target" "$stage/link"
+  /bin/mv -fh "$stage/link" "$link"
+elif ! points_to "$link" "$target"; then
+  /bin/ln -s "$target" "$link"
+fi
+print 'Installed. Run codex-relay for automatic switching or codex for the original CLI.'

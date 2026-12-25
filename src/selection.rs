@@ -127,7 +127,7 @@ fn consent(hud: &mut Status, pin: &str, low_balance: bool) -> Result<bool> {
         format!("Account {pin} unavailable.")
     };
     if !ui::interactive() || !io::stderr().is_terminal() {
-        eprintln!("{message} Run codex acc ls.");
+        eprintln!("{message} Run codex-relay account list.");
         return Ok(false);
     }
     let term = ui::Terminal::cbreak()?;
@@ -195,9 +195,6 @@ fn wait(
                 || inventory.changed(app)
             {
                 break;
-            }
-            if hud.enabled {
-                hud.awake = crate::power::active();
             }
             local_check = Instant::now() + Duration::from_millis(750);
         }
@@ -360,7 +357,7 @@ pub fn choose(
                 });
             ensure!(
                 possible,
-                "No verified usage data for an available account. Run codex acc ls."
+                "No verified usage data for an available account. Run codex-relay account list."
             );
             let ts = now();
             let upcoming = next_reset(&rows, &live.busy, preference, req.exhausted, ts);

@@ -11,6 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn accounts_dir() -> PathBuf {
+    home().join(".codex-accounts")
+}
+
 pub struct Local {
     pub base: PathBuf,
     pub folder: PathBuf,
@@ -22,74 +26,82 @@ impl Local {
     pub fn parse(args: &mut Vec<String>) -> Result<Self> {
         let cwd = env::current_dir()?;
         let mut local = Self {
-            base: home().join(".codex-accounts"),
+            base: accounts_dir(),
             folder: cwd.clone(),
             pin: String::new(),
             bound: false,
             explicit: false,
         };
-        // Old shell integrations supplied these flags before the separator.
-        if matches!(
-            args.first().map(String::as_str),
-            Some("--" | "--account" | "--bound" | "--project-label" | "--accounts-dir" | "--cwd")
-        ) && let Some(end) = args.iter().position(|a| a == "--")
-        {
-            let (pairs, rest) = args[..end].as_chunks::<2>();
-            for pair in pairs {
-                match pair[0].as_str() {
-                    "--account" if !local.bound => local.pin = pair[1].clone(),
-                    "--bound" if local.pin.is_empty() && !pair[1].is_empty() => {
-                        local.bound = true;
-                        local.pin = pair[1].clone();
-                    }
-                    "--cwd" => {
-                        local.folder = resolve(Path::new(&pair[1]), &cwd);
-                        local.explicit = true;
-                    }
-                    "--project-label" => {}
-                    "--accounts-dir" => local.base = resolve(Path::new(&pair[1]), &cwd),
-                    _ => invalid!("Invalid local launch options."),
-                }
-            }
-            if !rest.is_empty() {
-                invalid!("Invalid local launch options.")
-            }
-            args.drain(..=end);
-        }
-        Ok(local)
-    }
-    pub fn shortcuts(&mut self, args: &mut Vec<String>, app: &App) -> Result<()> {
-        let mut used = 0;
-        for word in args.iter() {
-            if word == "free" {
-                invalid!("Use codex [project]. A ready account is selected automatically.")
-            }
-            if !self.explicit
-                && let Some(path) = app.config.projects.get(word)
-            {
-                self.folder = path.clone();
-                self.explicit = true;
-            } else if self.pin.is_empty() && word == "default" {
-                self.pin = "1".into();
-            } else if self.pin.is_empty() && !config::reserved(word) && config::name(word) {
-                let p = app.resolve(word)?;
-                if !p.exists() {
-                    if config::digits(word) {
-                        invalid!("Account {word} not found. Run codex acc ls.")
-                    }
-                    break;
-                }
-                self.pin = p.name;
-            } else {
+        // Consume only the Relay prefix. A later -- may separate Codex
+        // images from the prompt and must stay in the native arguments.
+        let mut end = 0;
+        let mut needs_separator = false;
+        while let Some(option) = args.get(end) {
+            let (key, inline) = match option.strip_prefix("--account=") {
+                Some(value) => ("--account", Some(value)),
+                None => (option.as_str(), None),
+            };
+            if !matches!(
+                key,
+                "--account" | "--bound" | "--project-label" | "--accounts-dir" | "--cwd"
+            ) {
                 break;
             }
-            used += 1;
+            let Some(value) = inline.or_else(|| args.get(end + 1).map(String::as_str)) else {
+                invalid!("Missing value for {key}.")
+            };
+            match key {
+                "--account" | "--bound" => {
+                    if value.is_empty() || value.starts_with('-') {
+                        invalid!("Missing value for {key}.")
+                    }
+                    if !local.pin.is_empty() {
+                        invalid!("Specify the account once.")
+                    }
+                    local.bound = key == "--bound";
+                    local.pin = value.to_owned();
+                }
+                "--cwd" => {
+                    local.folder = resolve(Path::new(value), &cwd);
+                    local.explicit = true;
+                }
+                "--accounts-dir" => local.base = resolve(Path::new(value), &cwd),
+                _ => {}
+            }
+            needs_separator |= key != "--account";
+            end += if inline.is_some() { 1 } else { 2 };
         }
-        args.drain(..used);
+        if end > 0 && args.get(end).is_some_and(|s| s == "--") {
+            end += 1;
+        } else if needs_separator {
+            invalid!("Separate local launch options from Codex with --.")
+        } else if end > 0
+            && let Some(action) = args.get(end)
+        {
+            // A launch option must not turn an offline preview or a local
+            // management command into an actual message to the model.
+            match action.as_str() {
+                "demo" | "--demo" => invalid!("Run codex-relay demo without --account."),
+                "account" | "acc" => invalid!("Run codex-relay account --help."),
+                "nosleep" => invalid!("Run codex-relay nosleep without --account."),
+                "--all" => invalid!("Use codex-relay --account {} resume --all.", local.pin),
+                _ => {}
+            }
+        }
+        args.drain(..end);
+        Ok(local)
+    }
+
+    // Only the direct Relay interface can supply a pin in the launch prefix.
+    // A Codex positional argument is always a prompt or a native subcommand.
+    pub fn validate_pin(&mut self, app: &App) -> Result<()> {
         if !self.pin.is_empty() {
             let p = app.resolve(&self.pin)?;
             if !p.exists() {
-                invalid!("Account {} not found. Run codex acc ls.", p.name)
+                invalid!(
+                    "Account {} not found. Run codex-relay account list.",
+                    p.name
+                )
             }
             self.pin = p.name;
         }
@@ -146,7 +158,6 @@ const PICKER: &[&str] = &["--last", "--all", "--include-non-interactive"];
 #[derive(Default, Debug)]
 pub struct Client {
     pub argv: Vec<String>,
-    pub title: Option<String>,
     pub command: String,
     pub keys: HashSet<String>,
     pub cd: Option<PathBuf>,
@@ -188,20 +199,6 @@ impl Client {
                     inline = Some(&arg[2..]);
                 }
                 let fresh = c.keys.insert(key.to_owned());
-                if key == "--title" && matches!(c.command.as_str(), "" | "resume") {
-                    let Some(name) = inline.or_else(|| iter.next().map(String::as_str)) else {
-                        invalid!("Use --title \"Project name\" to name a new chat.")
-                    };
-                    if !fresh
-                        || name.trim().is_empty()
-                        || name.chars().count() > 100
-                        || crate::ui::clean(name) != name
-                    {
-                        invalid!("Give the new chat one title of 1 to 100 characters.")
-                    }
-                    c.title = Some(name.split_whitespace().collect::<Vec<_>>().join(" "));
-                    continue;
-                }
                 if matches!(key, "-h" | "--help" | "-V" | "--version") {
                     c.passthrough = true;
                 }
@@ -282,11 +279,6 @@ impl Client {
             c.argv.push(arg.clone());
         }
         c.passthrough |= config::admin(&c.command);
-        if c.title.is_some() && (!c.command.is_empty() || c.remote() || c.passthrough) {
-            invalid!(
-                "Use --title for a new local chat. In the resume menu press n to rename a chain."
-            )
-        }
         if c.command == "resume" {
             let mut values = positional.into_iter();
             if !c.keys.contains("--last") {

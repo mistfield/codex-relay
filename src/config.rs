@@ -1,9 +1,8 @@
 //! Local configuration is always resolved from HOME, never a checkout.
-use crate::runtime::{home, resolve};
+use crate::runtime::home;
 use anyhow::Result;
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
 };
@@ -57,8 +56,9 @@ pub fn name(word: &str) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    pub projects: BTreeMap<String, PathBuf>,
     pub auto_no_sleep: bool,
+    pub preauthorize_sleep_restore: bool,
+    pub clean_exit: bool,
     pub exclude_default: bool,
     pub share_config: bool,
     pub share_history: bool,
@@ -75,8 +75,10 @@ impl Settings {
         let Some(object) = raw.as_object_mut() else {
             invalid!("Expected an object in {}.", file.display())
         };
-        // Old configs can be used unchanged. Window positioning was retired.
+        // Ignore retired options so existing configurations remain usable.
         object.remove("auto_tile");
+        object.remove("cmd_v_images");
+        object.remove("projects");
         for (key, allowed) in [
             (
                 "sandbox",
@@ -94,27 +96,12 @@ impl Settings {
                 )
             }
         }
-        let Ok(mut config) = serde_json::from_value::<Settings>(raw) else {
+        let Ok(config) = serde_json::from_value::<Settings>(raw) else {
             invalid!(
                 "Unexpected settings in {}. Check the example config.",
                 file.display()
             )
         };
-        for (label, folder) in &mut config.projects {
-            if !name(label) || digits(label) || reserved(label) {
-                invalid!("Invalid or reserved project name in {}.", file.display())
-            }
-            let path = folder.to_string_lossy();
-            if !path.starts_with('/') && !path.starts_with("~/")
-                || path.chars().any(char::is_control)
-            {
-                invalid!(
-                    "Expected an absolute path or ~/… for {label} in {}.",
-                    file.display()
-                )
-            }
-            *folder = resolve(folder, &home());
-        }
         Ok(config)
     }
     fn load() -> Result<Self> {
@@ -126,14 +113,6 @@ impl Settings {
         }
     }
     pub fn label(&self, dir: &Path) -> String {
-        if let Some((label, _)) = self
-            .projects
-            .iter()
-            .filter(|(_, folder)| dir.starts_with(folder))
-            .max_by_key(|(_, folder)| folder.components().count())
-        {
-            return label.clone();
-        }
         if dir == home() {
             "~".into()
         } else {
@@ -181,24 +160,25 @@ mod tests {
     #[test]
     fn private_defaults_and_strict_values() {
         let parse = |s: &str| Settings::parse(s.as_bytes(), Path::new("config.json"));
-        let config = parse(r#"{"auto_tile":true}"#).unwrap();
+        let config = parse(r#"{"auto_tile":true,"cmd_v_images":true}"#).unwrap();
         assert!(!config.auto_no_sleep && !config.share_config && !config.share_history);
+        assert!(!config.clean_exit && !config.preauthorize_sleep_restore);
         assert!(config.sandbox.is_empty() && config.approval.is_empty());
         for s in [
             "null",
             "[]",
-            r#"{"projects":{"app":"/tmp"}}"#,
-            r#"{"projects":{"web":"."}}"#,
             r#"{"approval":"xyz"}"#,
             r#"{"approval":"on-failure"}"#,
             r#"{"approval":"untrusted"}"#,
             r#"{"share_history":1}"#,
             r#"{"auto_no_sleep":"true"}"#,
+            r#"{"preauthorize_sleep_restore":"true"}"#,
+            r#"{"clean_exit":"true"}"#,
             r#"{"unknown":false}"#,
         ] {
             assert!(parse(s).is_err(), "{s}");
         }
         let config = parse(r#"{"projects":{"a":"/work","b":"/work/sub"}}"#).unwrap();
-        assert_eq!(config.label(Path::new("/work/sub/dir")), "b");
+        assert_eq!(config.label(Path::new("/work/sub/dir")), "dir");
     }
 }

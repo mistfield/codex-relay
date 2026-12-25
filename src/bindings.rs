@@ -82,7 +82,7 @@ pub fn protect(app: &App, busy: &mut Busy, owner: Option<(&Path, &str)>) -> Resu
             entries
                 .get(cwd)
                 .is_some_and(|b| b.account == name && b.exhausted_until <= now()),
-            "Workspace reservation changed. Run codex acc bind again."
+            "Workspace reservation changed. Run codex-relay account bind again."
         );
     }
     omit_held(&entries, busy, owner);
@@ -270,7 +270,7 @@ pub fn manage(app: &App, action: &str, args: &[String]) -> Result<i32> {
             }
             json!({"status":"released"})
         }
-        _ => invalid!("Usage: codex acc bind [previous-account] | unbind | bindings"),
+        _ => invalid!("Usage: codex-relay account bind [previous-account] | unbind | bindings"),
     };
     writeln!(io::stdout(), "{result}")?;
     Ok(0)

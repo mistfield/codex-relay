@@ -34,24 +34,25 @@ pub fn clip(text: &str, width: usize) -> String {
     result.push('…');
     result
 }
-pub fn size() -> (usize, usize) {
-    let mut w = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut w) } == 0 && w.ws_col > 0 && w.ws_row > 0 {
-        (w.ws_col as usize, w.ws_row as usize)
-    } else {
+pub fn terminal_size() -> codex_relay::cinder::screen::Size {
+    use codex_relay::cinder::screen::Size;
+    Size::read().unwrap_or_else(|| {
         let dim = |key| {
             env::var(key)
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|n| *n > 0 && *n < 65536)
         };
-        (dim("COLUMNS").unwrap_or(80), dim("LINES").unwrap_or(24))
-    }
+        Size {
+            width: dim("COLUMNS").unwrap_or(80),
+            height: dim("LINES").unwrap_or(24),
+            aspect_milli: 2000,
+        }
+    })
+}
+pub fn size() -> (usize, usize) {
+    let size = terminal_size();
+    (size.width, size.height)
 }
 pub fn interactive() -> bool {
     io::stdin().is_terminal()
@@ -65,6 +66,10 @@ pub fn err(s: &str) {
     let mut stream = io::stderr().lock();
     let _ = stream.write_all(s.as_bytes());
     let _ = stream.flush();
+}
+/// Erase the visible screen only. Never send ED 3 (erase scrollback).
+pub fn clear_viewport() {
+    err("\x1b[0m\x1b[H\x1b[2J");
 }
 pub fn title(label: &str) {
     if io::stdout().is_terminal()

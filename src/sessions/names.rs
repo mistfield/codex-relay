@@ -1,5 +1,5 @@
 //! Relay names are independent of account numbers, native titles and file mtimes.
-//! A user-chosen name is a private, replaceable label for one chain of chats.
+//! Labels saved by older releases remain searchable alongside native titles.
 use super::{Conversation, is_id};
 use crate::{runtime, ui};
 use anyhow::{Result, ensure};
@@ -96,30 +96,6 @@ impl Chain {
                     .chars()
                     .any(|c| c.is_alphabetic() && !c.is_ascii())
                 && self.name.chars().count() <= 100)
-    }
-
-    pub fn rename(&self, base: &Path, name: &str) -> Result<()> {
-        ensure!(is_id(&self.root), "Missing conversation ID.");
-        let name = clean_name(name);
-        ensure!(name.chars().count() <= 100, "Use at most 100 characters.");
-        let mut label = load(base, &self.root);
-        label.name = numbered(&name)
-            .filter(|(_, n)| *n == self.part)
-            .map_or(name.clone(), |(stem, _)| stem.to_owned());
-        let dest = path(base, &self.root);
-        runtime::private_dir(dest.parent().unwrap())?;
-        if label.name.is_empty()
-            && label.aliases.is_empty()
-            && label.first.is_none()
-            && label.root.is_none()
-        {
-            runtime::remove(&dest)?;
-        } else {
-            let data = serde_json::to_vec(&label)?;
-            ensure!(data.len() <= 16384, "Name file too large.");
-            runtime::write_private(&dest, data)?;
-        }
-        Ok(())
     }
 
     pub fn remember(base: &Path, id: &str, root: &str, part: usize) -> Result<()> {

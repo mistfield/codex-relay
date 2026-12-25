@@ -11,9 +11,24 @@ use std::{
 
 const ENTER: &str = "\x1b[?1049h";
 const EXIT: &str = "\x1b[?1049l";
-const CHECK: &str = "checking accounts";
+const CHECK: &str = "Checking accounts";
 const AWAKE: &str = "no-sleep active";
-const GREEN: &str = "\x1b[38;2;158;206;106mno-sleep active\x1b[0m";
+const CLEAN: &str = "\x1b[0m\x1b[H\x1b[2J";
+
+// Fresh frames and incremental updates must both leave the terminal theme
+// visible, even between two dots belonging to the same Braille glyph.
+fn assert_default_background(output: &str) {
+    let sgr = regex::Regex::new(r"\x1b\[([0-9;:]*)m").unwrap();
+    let allowed = regex::Regex::new(r"^(0|38;2;[0-9]+;[0-9]+;[0-9]+|38;5;[0-9]+)$").unwrap();
+    for action in sgr.captures_iter(output) {
+        assert!(
+            allowed.is_match(&action[1]),
+            "unexpected SGR {:?}",
+            &action[1]
+        );
+    }
+    assert!(!output.contains("\x1b]11;") && !output.contains("\x1b]111"));
+}
 
 struct Pty {
     master: File,
@@ -108,7 +123,8 @@ impl Pty {
             }
             assert!(
                 Instant::now() < end && self.process.try_wait().unwrap().is_none(),
-                "Expected {needle:?}, got {frame:?}"
+                "Expected {needle:?}, received {} bytes",
+                frame.len()
             );
         }
     }
@@ -126,8 +142,8 @@ impl Pty {
             self.pump();
             assert!(
                 Instant::now() < end,
-                "hung client: {:?}",
-                String::from_utf8_lossy(&self.bytes)
+                "hung client after {} bytes",
+                self.bytes.len()
             );
         }
         while self.pump() {}
@@ -156,17 +172,82 @@ impl Drop for Pty {
         }
     }
 }
-fn active(l: &Lab, args: &[&str]) -> Command {
-    let mut cmd = l.cmd(args);
-    cmd.env("CODEX_NOSLEEP_FAKE_STATE", "1")
-        .env("CODEX_HUD_FONT", "0");
+fn active(mut cmd: Command) -> Command {
+    cmd.env("CODEX_NOSLEEP_FAKE_STATE", "1");
     cmd
+}
+
+#[test]
+fn clear_only_after_a_successful_full_screen_chat() {
+    let l = Lab::new();
+    let fixture = l.bin.join("codex");
+    let script = read(&fixture).replace(
+        r#"exit "${CLIENT_EXIT:-0}""#,
+        "print 'pToken usage: total=123'\nprint '  codex resume --all'\nexit \"${CLIENT_EXIT:-0}\"",
+    );
+    executable(&fixture, &script);
+    let terminal = |args: &[&str], exit: i32| {
+        let output = Pty::start(
+            active(l.cmd(args))
+                .env("TERM_PROGRAM", "Apple_Terminal")
+                .env("CLIENT_EXIT", exit.to_string()),
+        )
+        .finish(exit);
+        // The animation clears its own alternate screen, independently of
+        // whether the user opted into clearing the regular screen on exit.
+        if let Some((before, rest)) = output.split_once(ENTER) {
+            assert!(!before.contains(CLEAN));
+            return rest.split_once(EXIT).unwrap().1.to_owned();
+        }
+        output
+    };
+    assert!(!terminal(&[], 0).contains(CLEAN));
+    l.settings(json!({"clean_exit":true}));
+    let out = terminal(&[], 0);
+    assert!(
+        out.contains("pToken usage:") && out.ends_with(CLEAN),
+        "{out:?}"
+    );
+    assert!(!terminal(&[], 7).contains(CLEAN));
+    assert!(!terminal(&["--no-alt-screen"], 0).contains(CLEAN));
+    assert!(!terminal(&["exec", "hello"], 0).contains(CLEAN));
+    assert!(!terminal(&["--version"], 0).contains(CLEAN));
+    let piped = l.run(&[], 0);
+    assert!(piped.contains("codex resume --all") && !piped.contains(CLEAN));
+}
+
+#[test]
+fn clean_exit_leaves_a_failed_sleep_restore_visible() {
+    for success in [true, false] {
+        let l = power::setup();
+        l.settings(json!({"clean_exit":true, "auto_no_sleep":true}));
+        executable(
+            &l.home.join("toggle"),
+            r#"#!/bin/zsh -f
+if [[ $1 == 0 ]]; then
+  [[ $2 != --non-interactive ]] || exit 1
+  print 'simulated authentication' >&2
+  [[ ! -f "$HOME/fail" ]] || exit 1
+fi
+print "$1" > "$HOME/state"
+"#,
+        );
+        if !success {
+            l.put("fail", "");
+        }
+        let out = Pty::start(&mut power::command(&l, &[])).finish(0);
+        let (before, after) = out.split_once("simulated authentication").unwrap();
+        assert!(before.ends_with(CLEAN) && !out.contains("Restore normal sleep?"));
+        assert_eq!(after.ends_with(CLEAN), success, "{out:?}");
+        assert_eq!(after.contains("codex-relay nosleep off"), !success);
+        assert_eq!(read(l.home.join("state")).trim() == "0", success);
+    }
 }
 
 #[test]
 fn interrupting_archive_confirmation_needs_no_extra_keystroke() {
     let l = Lab::new();
-    let mut p = Pty::start(&mut l.cmd(&["acc", "rm", "2"]));
+    let mut p = Pty::start(&mut l.cmd(&["account", "archive", "2"]));
     p.until("[y/N]");
     p.interrupt();
     p.finish(130);
@@ -178,13 +259,13 @@ fn interrupting_archive_confirmation_needs_no_extra_keystroke() {
 #[test]
 fn cancelling_incognito_sign_in_releases_the_profile() {
     let l = Lab::new();
-    let mut p = Pty::start(l.cmd(&["acc", "add", "work"]).env("LOGIN_MODE", "hold"));
+    let mut p = Pty::start(l.cmd(&["account", "add", "work"]).env("LOGIN_MODE", "hold"));
     p.until("Press Ctrl+C to cancel");
     p.interrupt();
     p.finish(130);
     assert_eq!(l.count(), 0);
     assert!(!l.base.join("work").exists());
-    l.run(&["acc", "add", "work"], 0);
+    l.run(&["account", "add", "work"], 0);
 }
 #[test]
 fn every_switch_uses_a_single_temporary_screen() {
@@ -192,13 +273,12 @@ fn every_switch_uses_a_single_temporary_screen() {
     l.shared();
     l.limited(1, SID1);
     l.limited(2, SID2);
-    let out = Pty::start(active(&l, &["web"]).env("PROBE_DELAY", "0.36")).finish(0);
+    let out = Pty::start(active(l.cmd(&[])).env("PROBE_DELAY", "0.36")).finish(0);
     for value in [
-        AWAKE,
         CHECK,
-        "switching  1 → 2",
-        "switching  2 → 3",
-        "codex · 3 · web",
+        "Switching accounts · 1 → 2",
+        "Switching accounts · 2 → 3",
+        "codex-relay · 2 → 3 · web",
         "CLIENT 3",
     ] {
         assert!(out.contains(value), "{out:?}");
@@ -213,10 +293,14 @@ fn every_switch_uses_a_single_temporary_screen() {
         "\n",
         SID1,
         SID2,
-        "\x1b[?2026l",
+        AWAKE,
     ] {
         assert!(!out.contains(hidden), "{out:?}");
     }
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        out.matches("\x1b[?2026l").count()
+    );
     assert_eq!(out.matches(ENTER).count(), 6);
     assert_eq!(out.matches(EXIT).count(), 6);
     assert_eq!(l.activity("launches"), ["1", "2", "3"]);
@@ -228,7 +312,7 @@ fn repeated_queue_cycles_keep_the_same_hud() {
     l.shared();
     l.limited(1, SID1);
     l.status(["ok", "five", "weekly"]);
-    let mut p = Pty::start(active(&l, &[]).env("CODEX_RELAY_WAIT_POLL_SEC", "1"));
+    let mut p = Pty::start(active(l.cmd(&[])).env("CODEX_RELAY_WAIT_POLL_SEC", "1"));
     p.until("CLIENT 1");
     let end = Instant::now() + Duration::from_secs(10);
     while l.activity("probes").iter().filter(|s| *s == "2").count() < 4 {
@@ -246,14 +330,14 @@ fn repeated_queue_cycles_keep_the_same_hud() {
         .unwrap()
         .0;
     assert_eq!(wait.matches(ENTER).count(), 2);
-    let (before, queued) = wait.split_once("in queue").unwrap();
-    assert!(before.contains(CHECK) && !queued.contains(CHECK));
-    assert!(wait.contains("in queue · waiting for a free account"));
-    assert!(wait.contains(AWAKE) && wait.contains("switching  1 → 2"));
+    let (_, queued) = wait.split_once("Waiting for an account").unwrap();
+    assert!(!queued.contains(CHECK));
+    assert!(wait.contains("Waiting for an account · 00:"));
+    assert!(!wait.contains(AWAKE) && wait.contains("Switching accounts · 1 → 2"));
     for s in [
         "\r",
         "\n",
-        "Waiting",
+        "no-sleep",
         "checking in",
         "next check",
         "reset",
@@ -265,39 +349,39 @@ fn repeated_queue_cycles_keep_the_same_hud() {
     assert_eq!(l.count(), 0);
 }
 #[test]
-fn rio_queue_turns_the_hourglass_between_account_checks() {
+fn queue_keeps_turning_between_account_checks() {
     let l = Lab::new();
     l.status(["five", "weekly", "weekly"]);
     let mut p = Pty::start(
-        active(&l, &[])
-            .env("TERM_PROGRAM", "rio")
-            .env("CODEX_HUD_FONT", "motion")
+        active(l.cmd(&[]))
+            .env("TERM_PROGRAM", "ghostty")
             .env("CODEX_RELAY_WAIT_POLL_SEC", "30"),
     );
     p.until("Wait? [y/N]");
     p.key("y");
-    p.until("in queue");
+    p.until("Waiting for an account · 00:00");
     let probes = l.activity("probes");
-    // The first turn spans poses 16..48. The next pour starts at U+E940.
-    let turn = p.until("\u{e940}");
-    let poses: std::collections::HashSet<_> = turn
-        .chars()
-        .filter(|c| ('\u{e920}'..='\u{e93f}').contains(c))
-        .collect();
-    assert!(poses.len() >= 24, "queue turn poses: {poses:?}");
+    let cycle = p.until("Waiting for an account · 00:02");
+    let poses = cycle
+        .split("\x1b[?2026l")
+        .filter(|s| s.chars().filter(|c| ('⠁'..='⣿').contains(c)).count() > 20)
+        .count();
+    assert!(poses >= 15, "{poses} distinct updates while waiting");
+    assert!(!cycle.contains("Switching") && !cycle.contains(EXIT));
     assert_eq!(l.activity("probes"), probes);
     p.interrupt();
     p.finish(130);
     assert!(l.activity("launches").is_empty());
     assert_eq!(l.count(), 0);
 }
+
 #[test]
 fn queue_shows_distinct_reservations_and_updates_when_the_first_window_leaves() {
     let l = Lab::new();
     l.status(["timed", "timed", "weekly"]);
     let reset = (chrono::Local::now() + chrono::Duration::minutes(15)).timestamp();
     let join = || {
-        let mut p = Pty::start(active(&l, &[]).env("TEST_RESET_AT", reset.to_string()));
+        let mut p = Pty::start(active(l.cmd(&[])).env("TEST_RESET_AT", reset.to_string()));
         p.until("Wait? [y/N]");
         p.key("y");
         p
@@ -307,7 +391,10 @@ fn queue_shows_distinct_reservations_and_updates_when_the_first_window_leaves() 
         let file = l.locks.join(format!("{}.json", p.process.id()));
         let lease: Value = serde_json::from_str(&read(file)).unwrap();
         assert_eq!(lease["reserved_account"], account);
-        assert!(frame.contains("in queue · next reset"), "{frame:?}");
+        assert!(
+            frame.contains("Waiting for an account · next reset"),
+            "{frame:?}"
+        );
     };
     let mut first = join();
     check(&mut first, "1");
@@ -329,16 +416,16 @@ fn queue_forecast_respects_pins_and_pending_reservations() {
             "account 1",
         ),
         (json!({"queued_at":1,"pinned_account":"2"}), "account 1"),
-        (json!({"queued_at":1}), "waiting for a free account"),
+        (json!({"queued_at":1}), "Waiting for an account · 00:"),
     ] {
         let l = Lab::new();
         l.status(["timed", "timed", "weekly"]);
         l.lock("", earlier);
-        let mut p = Pty::start(active(&l, &["1"]).env("TEST_RESET_AT", reset.to_string()));
+        let mut p = Pty::start(active(l.pinned("1", &[])).env("TEST_RESET_AT", reset.to_string()));
         p.until("Wait? [y/N]");
         p.key("y");
-        let frame = p.until("in queue · ");
-        assert!(frame.contains(expected), "{frame:?}");
+        let frame = p.until(expected);
+        assert!(frame.contains("Waiting for an account · "));
         p.interrupt();
         p.finish(130);
     }
@@ -351,24 +438,24 @@ fn queued_handoff_shows_a_real_reset_and_resumes_in_the_same_screen() {
     l.status(["ok", "timed", "weekly"]);
     let reset = chrono::Local::now() + chrono::Duration::minutes(15);
     let mut p = Pty::start(
-        active(&l, &[])
+        active(l.cmd(&[]))
             .env("TEST_RESET_AT", reset.timestamp().to_string())
             .env("CODEX_RELAY_WAIT_POLL_SEC", "4"),
     );
     p.until("CLIENT 1");
-    let waiting = p.until("in queue · next reset");
+    let waiting = p.until(" · account 2");
     assert!(
         waiting.contains(&reset.format("%H:%M:%S").to_string()),
         "{waiting}"
     );
-    assert!(waiting.contains("account 2"));
+    assert!(waiting.contains("Waiting for an account · next reset"));
     p.resize(26, 2);
-    p.until("in queue · 14:");
+    p.until("Waiting · 14:");
     p.resize(88, 20);
-    p.until("in queue · next reset");
+    p.until("Waiting for an account · next reset");
     l.put("probe-2", "ok");
     let out = p.finish(0);
-    assert!(out.contains("switching  1 → 2") && out.contains("CLIENT 2"));
+    assert!(out.contains("Switching accounts · 1 → 2") && out.contains("CLIENT 2"));
     assert_eq!(out.matches(ENTER).count(), out.matches(EXIT).count());
     assert_eq!(l.count(), 0);
 }
@@ -384,10 +471,10 @@ fn long_transfer_shares_the_unused_balance_and_wakes_on_an_earlier_release() {
     let reset = chrono::Local::now() + chrono::Duration::minutes(20);
     l.remaining(2, 4, 22, reset.timestamp());
     let busy = l.lock("3", json!({}));
-    let mut p = Pty::start(&mut active(&l, &["1"]));
-    let frame = p.until("in queue · next reset");
+    let mut p = Pty::start(&mut active(l.pinned("1", &[])));
+    let frame = p.until("need >5% (5h)");
     assert!(frame.contains("account 2") && frame.contains(&reset.format("%H:%M:%S").to_string()));
-    assert!(frame.contains("need >5% (5h)"));
+    assert!(frame.contains("Waiting for an account · next reset"));
     assert_eq!(l.activity("launches"), ["1"]);
     let lease: Value =
         serde_json::from_str(&read(l.locks.join(format!("{}.json", p.process.id())))).unwrap();
@@ -399,15 +486,17 @@ fn long_transfer_shares_the_unused_balance_and_wakes_on_an_earlier_release() {
     // for an eligible account even if its forecast was for a different one.
     l.put("probe-1", "five");
     assert!(
-        l.run(&["acc", "ls"], 0)
+        l.run(&["account", "list"], 0)
             .lines()
             .any(|line| line.trim_start().starts_with('2') && line.contains("READY"))
     );
-    l.run(&["2", "quick question"], 0);
+    l.run_pinned("2", &["quick question"], 0);
     assert_eq!(l.activity("launches"), ["1", "2"]);
     fs::remove_file(busy).unwrap();
     let out = p.finish(0);
-    assert!(out.contains("switching  1 → 3") && !out.contains("switching  1 → 2"));
+    assert!(
+        out.contains("Switching accounts · 1 → 3") && !out.contains("Switching accounts · 1 → 2")
+    );
     assert_eq!(l.activity("launches"), ["1", "2", "3"]);
     assert_eq!(l.notes().len(), 1);
     assert!(l.argv("3").last().unwrap().contains("part-0020.md"));
@@ -428,13 +517,13 @@ fn a_queued_transfer_can_return_to_the_owner_without_leaving_a_snapshot() {
     l.remaining(1, 3, 16, 0);
     l.remaining(2, 5, 80, 0);
     l.put("probe-3", "weekly");
-    let mut p = Pty::start(&mut active(&l, &["resume", SID1, "extra"]));
+    let mut p = Pty::start(&mut active(l.cmd(&["resume", SID1, "extra"])));
     assert!(p.until("Wait? [y/N]").contains("Auto-switch needs >5%"));
     p.key("y");
-    p.until("in queue");
+    p.until("Waiting for an account");
     fs::remove_file(busy).unwrap();
     let out = p.finish(0);
-    assert!(!out.contains("switching"));
+    assert!(!out.contains("Switching"));
     assert_eq!(l.activity("launches"), ["1"]);
     assert_eq!(&l.argv("1")[1..], ["resume", SID1, "extra"]);
     assert!(l.notes().is_empty());
@@ -453,8 +542,8 @@ fn a_long_transfer_rechecks_the_balance_and_cleans_up_on_cancel() {
         );
         l.remaining(2, 5, 30, 0);
         l.put("probe-3", "weekly");
-        let mut p = Pty::start(active(&l, &["1"]).env("CODEX_RELAY_WAIT_POLL_SEC", "1"));
-        p.until("in queue · waiting for >5% left (5h)");
+        let mut p = Pty::start(active(l.pinned("1", &[])).env("CODEX_RELAY_WAIT_POLL_SEC", "1"));
+        p.until("Waiting for an account · need >5% (5h)");
         assert_eq!(l.activity("launches"), ["1"]);
         if cancel {
             p.interrupt();
@@ -487,7 +576,7 @@ fn client_left_in_synchronized_output_gets_reset() {
     l.shared();
     l.limited(1, SID1);
     l.put("interrupt-1", "");
-    let out = Pty::start(&mut active(&l, &[])).finish(0);
+    let out = Pty::start(&mut active(l.cmd(&[]))).finish(0);
     assert!(out.contains("\x1b[?2026l") && out.contains("\x1b[?1049l\x1b[?25h"));
     assert!(out.contains("CLIENT 2"));
 }
@@ -495,7 +584,7 @@ fn client_left_in_synchronized_output_gets_reset() {
 fn interrupted_probe_closes_hud_and_leaves_no_lease() {
     let l = Lab::new();
     l.status(["slow"; 3]);
-    let mut p = Pty::start(&mut active(&l, &[]));
+    let mut p = Pty::start(&mut active(l.cmd(&[])));
     p.until(CHECK);
     p.interrupt();
     let out = p.finish(130);
@@ -506,7 +595,7 @@ fn interrupted_probe_closes_hud_and_leaves_no_lease() {
 fn errors_appear_after_terminal_is_restored() {
     let l = Lab::new();
     l.status(["guest", "api", "missing"]);
-    let out = Pty::start(active(&l, &[]).env("PROBE_DELAY", "0.3")).finish(1);
+    let out = Pty::start(active(l.cmd(&[])).env("PROBE_DELAY", "0.3")).finish(1);
     let err = out.rsplit_once(EXIT).unwrap().1;
     assert!(err.contains("No verified usage data") && !err.contains(CHECK));
 }
@@ -535,11 +624,10 @@ fn queue_consent_is_erased_and_cancellation_releases_the_slot() {
     for id in ["1", "2", "3"] {
         l.lock(id, json!({}));
     }
-    let mut p = Pty::start(&mut active(&l, &[]));
+    let mut p = Pty::start(&mut active(l.cmd(&[])));
     p.until("Wait? [y/N]");
     p.key("Y");
-    p.until(CHECK);
-    p.until("in queue · waiting for a free account");
+    p.until("Waiting for an account · 00:");
     assert_eq!(l.count(), 4);
     p.interrupt();
     let text = p.finish(130);
@@ -550,7 +638,7 @@ fn queue_consent_is_erased_and_cancellation_releases_the_slot() {
 fn decline_wait_does_not_launch_another_profile() {
     let l = Lab::new();
     l.lock("2", json!({}));
-    let mut p = Pty::start(&mut active(&l, &["2"]));
+    let mut p = Pty::start(&mut active(l.pinned("2", &[])));
     p.until("Account 2 unavailable. Wait? [y/N]");
     p.key("\r");
     p.finish(1);
@@ -561,7 +649,7 @@ fn account_tabs_show_emails_only_on_request() {
     let l = Lab::new();
     l.status(["ok", "error", "weekly"]);
     l.lock("2", json!({}));
-    let mut p = Pty::start(&mut l.cmd(&["acc", "ls"]));
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
     let first = p.until("Limits unavailable for 2");
     assert!(
         first.contains("[Limits]") && first.contains("WEEK LEFT") && !first.contains("@example")
@@ -586,7 +674,7 @@ fn account_tabs_show_emails_only_on_request() {
 fn accounts_can_be_closed_while_a_probe_is_blocked() {
     let l = Lab::new();
     l.status(["slow"; 3]);
-    let mut p = Pty::start(&mut l.cmd(&["acc", "ls"]));
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
     p.until("CHECKING");
     p.key("\t");
     p.until("[Accounts]");
@@ -597,7 +685,7 @@ fn accounts_can_be_closed_while_a_probe_is_blocked() {
 #[test]
 fn account_refresh_does_not_move_selection() {
     let l = Lab::new();
-    let mut p = Pty::start(l.cmd(&["acc", "ls"]).env("PROBE_DELAY", "0.2"));
+    let mut p = Pty::start(l.cmd(&["account", "list"]).env("PROBE_DELAY", "0.2"));
     p.until("Next → 1");
     p.key("j");
     p.until(">  2");
@@ -613,7 +701,7 @@ fn account_refresh_does_not_move_selection() {
 #[test]
 fn local_occupancy_changes_without_extra_network_requests() {
     let l = Lab::new();
-    let mut p = Pty::start(&mut l.cmd(&["acc", "ls"]));
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
     p.until("Next → 1");
     l.lock("1", json!({}));
     let active = p.until("BUSY");
@@ -627,7 +715,7 @@ fn picker_handles_unicode_search() {
     let l = Lab::new();
     l.log(1, SID1, "Первая серия", &l.web);
     l.log(2, SID2, "Вторая серия", &l.web);
-    let mut p = Pty::start(&mut l.cmd(&["web", "resume"]));
+    let mut p = Pty::start(&mut l.cmd(&["resume"]));
     p.until("1/2");
     p.key("/ВТОрая\r");
     p.until("1/1");
@@ -640,7 +728,7 @@ fn picker_resize_quit_needs_no_network() {
     let l = Lab::new();
     l.log(1, SID1, "One", &l.web);
     l.log(2, SID2, "Two", &l.web);
-    let mut p = Pty::start(&mut l.cmd(&["2", "web", "resume"]));
+    let mut p = Pty::start(&mut l.pinned("2", &["resume"]));
     let frame = p.until("1/1");
     assert!(!frame.contains("One"));
     p.resize(38, 10);
@@ -684,12 +772,55 @@ fn open_rows_are_visible_but_cannot_be_selected() {
     assert!(l.activity("probes").is_empty());
 }
 #[test]
+fn parent_folder_picker_finds_projects_and_restores_the_saved_subdirectory() {
+    let l = Lab::new();
+    let projects = l.home.join("Projects");
+    let nested = projects.join("amanita/kit");
+    fs::create_dir_all(&nested).unwrap();
+    l.log(1, SID1, "Build", &l.web);
+    l.log(2, SID2, "Build", &nested);
+    l.log(3, SID3, "Outside", &l.home);
+    let mut p = Pty::start(l.cmd(&["resume"]).current_dir(&projects));
+    let frame = p.until("q quit");
+    assert!(frame.contains("amanita  ·  Build") && frame.contains("website  ·  Build"));
+    assert!(!frame.contains("Outside"));
+    p.key("/AMANITA\r");
+    p.until("1/1");
+    p.key("\r");
+    p.finish(0);
+    assert_eq!(l.argv("2"), [nested.to_str().unwrap(), "resume", SID2]);
+}
+
+#[test]
+fn missing_projects_are_marked_and_stay_in_the_picker_until_the_folder_returns() {
+    let l = Lab::new();
+    let projects = l.home.join("Projects");
+    let old = projects.join("flow");
+    let log = l.log(1, SID1, "Original", &old);
+    let before = read(&log);
+    let mut p = Pty::start(l.cmd(&["resume"]).current_dir(&projects));
+    let frame = p.until("q quit");
+    assert!(frame.contains("MISSING  flow  ·  Original"));
+    p.key("\r");
+    p.until("Folder unavailable");
+    assert!(!old.exists() && l.activity("probes").is_empty() && l.activity("launches").is_empty());
+    assert_eq!(read(&log), before);
+    fs::create_dir(&old).unwrap();
+    p.key("r");
+    let frame = p.until("q quit");
+    assert!(!frame.contains("MISSING"));
+    p.key("\r");
+    p.finish(0);
+    assert_eq!(l.argv("1"), [old.to_str().unwrap(), "resume", SID1]);
+}
+
+#[test]
 fn all_projects_picker_opens_the_saved_directory() {
     let l = Lab::new();
     let service = l.web.with_file_name("service");
     l.log(1, SID1, "One", &service);
-    let mut p = Pty::start(&mut l.cmd(&["web", "resume", "--all"]));
-    p.until("api  ·  One");
+    let mut p = Pty::start(&mut l.cmd(&["resume", "--all"]));
+    p.until("service  ·  One");
     p.key("\r");
     p.finish(0);
     assert_eq!(l.argv("1"), [service.to_str().unwrap(), "resume", SID1]);
@@ -698,59 +829,61 @@ fn all_projects_picker_opens_the_saved_directory() {
 fn preview_never_reads_settings_or_starts_the_client() {
     let l = Lab::new();
     l.put(SETTINGS, "invalid");
-    let mut p = Pty::start(
-        l.cmd(&["--demo", "queue"])
-            .env_remove("NO_COLOR")
-            .env_remove("COLORTERM")
-            .env("CODEX_HUD_FONT", "1"),
-    );
+    let mut p = Pty::start(l.cmd(&["demo", "queue"]).env("TERM", "xterm-ghostty"));
     let first = p.until(CHECK);
-    assert!(first.contains("\x1b[32m\u{e900}") && first.contains("\x1b[33m\u{e910}"));
-    p.until("in queue · next reset");
-    p.until("switching  2 → 3");
+    assert!(first.contains("\x1b[22;0t") && first.contains("codex-relay · web"));
+    p.until("Waiting for an account · next reset");
+    p.until("Switching accounts · 2 → 3");
     let out = p.finish(0);
+    assert_default_background(&out);
     assert_eq!(out.matches(ENTER).count(), 1);
-    assert!(!out.contains("\x1b[22;0t") && !out.contains("codex · 2 · web"));
+    assert_eq!(out.matches(EXIT).count(), 1);
+    assert!(out.ends_with("\x1b[23;0t") && !out.contains("no-sleep"));
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }
 
 #[test]
-fn kitty_preview_follows_the_switch_and_restores_the_title() {
+fn resizing_the_preview_preserves_the_transition_and_restores_the_title() {
     let l = Lab::new();
-    let mut p = Pty::start(l.cmd(&["--demo"]).env("TERM", "xterm-kitty"));
+    let mut p = Pty::start(l.cmd(&["demo"]).env("TERM_PROGRAM", "ghostty"));
     let check = p.until(CHECK);
-    assert!(check.contains("\x1b[22;0t\x1b]0;codex · 2 · web\x07"));
-    let switched = p.until("switching  2 → 3");
-    assert!(!switched.contains("\x1b]0;codex · 2 → 3 · web\x07"));
+    assert!(check.contains("\x1b[22;0t") && check.contains("codex-relay · web"));
+    let switched = p.until("Switching accounts · 2 → 3");
+    assert!(switched.contains("codex-relay · 2 → 3 · web\x07"));
     p.resize(12, 2);
-    let small = p.until("2 → 3");
-    assert!(small.contains("no-sleep") && !small.contains('…'));
+    let small = p.until("\x1b[2;4H2 → 3");
+    assert!(!small.contains("no-sleep") && !small.contains('…'));
     p.resize(1, 1);
-    p.until("\x1b[H\x1b[K\x1b[J");
+    p.until("\x1b[H\x1b[2J");
     p.resize(88, 20);
-    p.until("switching  2 → 3");
+    p.until("Switching accounts · 2 → 3");
     let out = p.finish(0);
+    assert_default_background(&out);
+    assert!(out.matches(CLEAN).count() >= 4);
     assert_eq!(out.matches(ENTER).count(), 1);
     assert_eq!(out.matches(EXIT).count(), 1);
     assert!(out.ends_with("\x1b[23;0t"));
-    assert!(out.contains("\x1b]0;codex · 3 · web\x07") && !out.contains("in queue"));
-    assert!(!out.contains(['\r', '\n']));
+    assert!(!out.contains("Waiting") && !out.contains(['\r', '\n']));
 }
 
 #[test]
-fn cancelling_the_kitty_preview_restores_the_title_and_cursor() {
+fn cancelling_the_preview_restores_the_title_and_cursor() {
     let l = Lab::new();
-    let mut p = Pty::start(l.cmd(&["--demo"]).env("TERM", "xterm-kitty"));
+    let mut p = Pty::start(l.cmd(&["demo"]).env("TERM", "xterm-ghostty"));
     p.until(CHECK);
     p.interrupt();
     let out = p.finish(130);
     assert_eq!(out.matches("\x1b[22;0t").count(), 1);
     assert_eq!(out.matches("\x1b[23;0t").count(), 1);
     assert!(out.contains("\x1b[?1049l\x1b[23;0t"));
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        out.matches("\x1b[?2026l").count()
+    );
 }
 
 #[test]
-fn picker_renames_whole_chain_locally_preserving_previous_search_and_original_logs() {
+fn picker_reads_legacy_names_and_preserves_original_titles_and_logs() {
     let l = Lab::new();
     let a = l.log(1, SID1, "Старый заголовок", &l.web);
     let b = l.log(2, SID2, "Continue session", &l.web);
@@ -763,12 +896,14 @@ fn picker_renames_whole_chain_locally_preserving_previous_search_and_original_lo
     )
     .unwrap();
     let before = (read(&a), read(&b));
-    let mut p = Pty::start(&mut l.cmd(&["web", "resume"]));
-    p.until("n rename");
-    p.key("n");
-    p.until("Name entire chain");
-    p.key("Night Pilot\r");
-    let frame = p.until("Chain name updated");
+    let labels = l.base.join(".relay-titles");
+    fs::create_dir(&labels).unwrap();
+    let label = labels.join(format!("{SID1}.json"));
+    let saved = r#"{"name":"Night Pilot"}"#;
+    fs::write(&label, saved).unwrap();
+    let mut p = Pty::start(&mut l.cmd(&["resume"]));
+    let frame = p.until("q quit");
+    assert!(!frame.contains("rename"));
     assert!(frame.contains("Night Pilot #1") && frame.contains("Night Pilot #2"));
     assert!(frame.contains("Accounts  1 → 2"));
     p.key("/СТАРЫЙ\r");
@@ -776,22 +911,18 @@ fn picker_renames_whole_chain_locally_preserving_previous_search_and_original_lo
     p.key("q");
     p.finish(0);
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
-    let mut p = Pty::start(&mut l.cmd(&["2", "resume"]));
+    let mut p = Pty::start(&mut l.pinned("2", &["resume"]));
     let only = p.until("Night Pilot #2");
     assert!(only.contains("Chat 2 of 2") && !only.contains("Night Pilot #1"));
-    p.key("n");
-    p.until("restore original");
-    p.key("\r");
-    let frame = p.until("Chain name updated");
-    assert!(frame.contains("Старый заголовок #2"));
     p.key("q");
     p.finish(0);
+    assert_eq!(read(label), saved);
     assert_eq!((read(a), read(b)), before);
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }
 
 #[test]
-fn cancelling_a_picker_rename_leaves_no_file_and_narrow_panes_keep_the_number() {
+fn picker_ignores_the_retired_rename_key_and_narrow_panes_keep_the_number() {
     let l = Lab::new();
     l.log(
         1,
@@ -800,14 +931,11 @@ fn cancelling_a_picker_rename_leaves_no_file_and_narrow_panes_keep_the_number() 
         &l.web,
     );
     let mut p = Pty::start(&mut l.cmd(&["resume"]));
-    p.until("n rename");
-    p.key("nCancel this");
-    p.until("Cancel this_");
-    p.key("\x1b");
-    p.until("n rename");
+    p.until("q quit");
+    p.key("n");
     p.resize(38, 10);
     let frame = p.until("Resume");
-    assert!(frame.contains("… #1"));
+    assert!(frame.contains("… #1") && !frame.contains("n name") && !frame.contains("Name  "));
     p.key("q");
     p.finish(0);
     assert!(!l.base.join(".relay-titles").exists());
@@ -838,109 +966,95 @@ fn picker_search_by_number_and_id_excludes_other_parts_and_old_title_references(
 }
 
 #[test]
-fn kitty_handoff_uses_the_second_row_and_keeps_the_title_short() {
+fn transferred_resume_uses_the_actual_route_and_returns_the_title_before_start() {
     let l = Lab::new();
     l.shared();
     l.log(1, SID1, "Night Train", &l.web);
     let out = Pty::start(
-        active(&l, &["2", "web", "resume", SID1])
+        active(l.pinned("2", &["resume", SID1]))
             .env("PROBE_DELAY", "0.45")
-            .env("TERM", "xterm-kitty"),
+            .env("TERM", "xterm-ghostty"),
     )
     .finish(0);
     let (before, after) = out.split_once("CLIENT 2").unwrap();
-    let (checking, transition) = before.split_once("switching  1 → 2").unwrap();
+    let (checking, transition) = before.split_once("Switching accounts · 1 → 2").unwrap();
     assert!(checking.contains(CHECK));
-    assert!(!transition.contains(CHECK));
-    assert_eq!(before.matches("codex · 2 · web").count(), 1);
-    assert!(!before.contains("codex · 1 → 2") && !before.contains("selected"));
-    assert!(!after.contains("switching") && !after.contains("codex · 2 · web"));
-    assert!(!out.contains("\x1b[38;2;"));
+    assert!(checking.contains("codex-relay · 1 → 2 · website\x07"));
+    assert!(!transition.contains(CHECK) && !before.contains("selected"));
+    assert!(transition.contains("\x1b[23;0t"));
+    assert!(!after.contains("Switching") && !after.contains("\x1b]0;"));
+    assert!(!out.contains("\x1b[38;"));
 }
 
 #[test]
-fn first_kitty_start_checks_and_selects_in_place_then_hands_off_the_last_frame() {
+fn ghostty_launch_keeps_power_in_the_background_and_hands_off_a_blank_frame() {
     let l = power::setup();
+    l.settings(json!({"auto_no_sleep":true,"cmd_v_images":true}));
     l.status(["weekly", "ok", "weekly"]);
     let out = Pty::start(
         power::command(&l, &[])
-            .env("TERM", "xterm-kitty")
-            .env("CODEX_HUD_FONT", "1")
+            .env("TERM", "xterm-ghostty")
             .env_remove("NO_COLOR"),
     )
     .finish(0);
     let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     let visible = sgr.replace_all(&out, "");
     let (before, after) = visible.split_once("CLIENT 2").unwrap();
-    let (moon, checking) = before.split_once(CHECK).unwrap();
-    assert!(moon.starts_with("\x1b[?1049h\x1b[?25l\x1b[H\u{e900}  no-sleep mode …"));
-    let (progress, selected) = checking.split_once("✦  account 2 selected").unwrap();
-    assert!(progress.contains(AWAKE) && !before.contains('\u{e90c}'));
-    assert_eq!(before.matches("\x1b[H").count(), 2); // Relay, then the client
-    assert!(before.contains("\x1b[2;1H✦  account 2 selected"));
-    assert!(
-        selected
-            .contains("\x1b[?2026h\x1b]0;codex · 2 · website\x07\x1b[?25h\x1b[?1049l\x1b[?1049h")
-    );
-    assert!(!selected.contains(CHECK) && !before.contains("switching"));
-    assert_eq!(before.matches("\x1b]0;").count(), 1);
-    assert!(!after.contains(AWAKE) && !after.contains("selected"));
+    let (opening, checking) = before.split_once(CHECK).unwrap();
+    assert!(opening.starts_with("\x1b[22;0t\x1b[?1049h\x1b[?25l"));
+    let (progress, selected) = checking.split_once("Account 2 selected").unwrap();
+    assert!(progress.contains("codex-relay · website\x07"));
+    assert!(selected.contains("codex-relay · 2 · website\x07"));
+    assert!(out.contains("\x1b[38;2;255;255;255m"));
+    assert_default_background(&out);
+    assert!(!out.contains("no-sleep") && !out.contains('☾'));
+    assert!(!selected.contains(CHECK) && !before.contains("Switching"));
+    let dark = selected.rsplit_once("\x1b]0;codex-relay\x07").unwrap().1;
+    assert!(!dark.chars().any(|c| ('⠁'..='⣿').contains(&c)));
+    assert!(dark.contains("\x1b[2K") && !dark.contains("selected"));
+    assert!(dark.contains("\x1b[?2026h\x1b[?25h\x1b[?1049l\x1b[23;0t\x1b[?1049h"));
+    assert_eq!(before.matches("\x1b[H").count(), 2); // Relay then the client
+    assert!(!after.contains("\x1b]0;") && !after.contains("selected"));
     assert!(after.ends_with("\x1b[?2026l"));
-    assert!(out.contains(GREEN));
     assert_eq!(l.activity("transitions"), ["1", "0"]);
     assert_eq!(l.count(), 0);
 }
 
 #[test]
-fn failed_power_request_never_gets_a_green_moon() {
+fn failed_power_request_is_reported_without_claiming_success() {
     let l = power::setup();
     l.put("fail-1", "");
-    let out = Pty::start(
-        power::command(&l, &[])
-            .env("TERM", "xterm-kitty")
-            .env("CODEX_HUD_FONT", "1")
-            .env_remove("NO_COLOR"),
-    )
-    .finish(0);
-    let text = regex::Regex::new(r"\x1b\[[0-9;]*m")
-        .unwrap()
-        .replace_all(&out, "");
-    assert!(text.contains("no-sleep mode …") && text.contains("no-sleep off"));
-    assert!(!out.contains("\x1b[32m") && !out.contains(GREEN) && !text.contains(AWAKE));
-    assert!(text.contains("account 1 selected") && text.contains("CLIENT 1"));
+    let out = Pty::start(power::command(&l, &[]).env("TERM_PROGRAM", "ghostty")).finish(0);
+    assert!(out.contains("Could not set sleep protection: Closed-lid mode is off."));
+    assert!(!out.contains(AWAKE));
+    assert!(out.contains("Account 1 selected") && out.contains("CLIENT 1"));
     assert!(l.activity("transitions").is_empty());
 }
 
 #[test]
-fn rio_animates_the_hourglass_then_keeps_the_moon_and_star_in_motion() {
+fn a_regular_truecolor_terminal_gets_the_same_disk_without_special_fonts() {
     let l = Lab::new();
     let out = Pty::start(
-        l.cmd(&["--demo"])
-            .env("TERM_PROGRAM", "rio")
-            .env("CODEX_HUD_FONT", "motion")
+        l.cmd(&["demo"])
+            .env("COLORTERM", "truecolor")
             .env_remove("NO_COLOR"),
     )
     .finish(0);
-    let (check, switch) = out.split_once("switching  ").unwrap();
-    assert!(check.contains(GREEN) && switch.contains(GREEN));
-    let glass = '\u{e910}'..='\u{ea2f}';
-    let poses: std::collections::HashSet<_> = check
-        .chars()
-        .filter(|c| glass.contains(c))
-        .map(|c| (c as u32 - 0xe910) % 48)
-        .collect();
-    assert!(poses.len() >= 40, "hourglass poses: {poses:?}");
-    assert!(!switch.chars().any(|c| glass.contains(&c)));
-    assert!(!out.contains("\x1b[32m") && !out.contains('\u{e90c}'));
-    for range in ['\u{ea40}'..='\u{ea63}', '\u{ea64}'..='\u{ea87}'] {
-        let shapes: std::collections::HashSet<_> =
-            switch.chars().filter(|c| range.contains(c)).collect();
-        assert!(shapes.len() >= 20);
+    let (check, switch) = out.split_once("codex-relay · 2 → 3 · web").unwrap();
+    for phase in [check, switch] {
+        assert!(phase.contains("\x1b[38;2;"));
+        assert_default_background(phase);
+        assert!(phase.chars().filter(|c| ('⠁'..='⣿').contains(c)).count() > 100);
+        assert!(
+            !phase
+                .chars()
+                .any(|c| ('\u{e900}'..='\u{ea87}').contains(&c))
+        );
     }
     let text = regex::Regex::new(r"\x1b\[[0-9;]*m")
         .unwrap()
         .replace_all(&out, "");
-    assert!(text.contains("switching  2 ───────→ 3"));
+    assert!(text.contains("Switching accounts · 2 → 3"));
     assert_eq!(text.matches(ENTER).count(), 1);
     assert_eq!(text.matches(EXIT).count(), 1);
     assert!(out.ends_with("\x1b[23;0t"));
@@ -948,96 +1062,96 @@ fn rio_animates_the_hourglass_then_keeps_the_moon_and_star_in_motion() {
 }
 
 #[test]
-fn rio_launch_hands_off_the_confirmed_status_once() {
-    let l = power::setup();
-    let out = Pty::start(
-        power::command(&l, &[])
-            .env("TERM", "rio")
-            .env("CODEX_HUD_FONT", "motion")
-            .env_remove("NO_COLOR"),
-    )
-    .finish(0);
-    let (before, after) = out.split_once("CLIENT 1").unwrap();
-    let (pending, active) = before.split_once(GREEN).unwrap();
-    assert!(pending.contains("no-sleep mode …") && !pending.contains(AWAKE));
-    let plain = regex::Regex::new(r"\x1b\[[0-9;]*m")
-        .unwrap()
-        .replace_all(active, "");
-    assert!(plain.contains("account 1 selected"));
-    assert!(plain.contains("\x1b[?2026h\x1b]0;codex · 1 · website\x07"));
-    assert!(!after.contains(AWAKE) && !after.contains("selected"));
-    assert!(after.ends_with("\x1b[?2026l"));
-    assert_eq!(l.activity("transitions"), ["1", "0"]);
+fn indexed_terminal_uses_grayscale_and_balances_synchronized_updates() {
+    let l = Lab::new();
+    let out = Pty::start(l.cmd(&[]).env_remove("NO_COLOR")).finish(0);
+    assert!(out.contains("\x1b[38;5;"));
+    assert_default_background(&out);
+    assert!(!out.contains("\x1b[38;2;") && !out.contains(AWAKE));
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        out.matches("\x1b[?2026l").count()
+    );
+    assert_eq!(out.matches("\x1b[22;0t").count(), 1);
+    assert_eq!(out.matches("\x1b[23;0t").count(), 1);
 }
 
 #[test]
-fn rio_leaves_multiplexers_and_inline_clients_alone() {
+fn multiplexers_and_inline_clients_skip_the_intro() {
     let l = Lab::new();
     for cmd in [
-        active(&l, &[]).env("TMUX", "1"),
-        active(&l, &[]).env("STY", "1"),
-        &mut active(&l, &["--no-alt-screen"]),
+        active(l.cmd(&[])).env("TMUX", "1"),
+        active(l.cmd(&[])).env("STY", "1"),
+        active(l.cmd(&[])).env("TERM", "screen-256color"),
+        &mut active(l.cmd(&["--no-alt-screen"])),
     ] {
-        let out = Pty::start(cmd.env("TERM_PROGRAM", "rio")).finish(0);
+        let out = Pty::start(cmd.env("TERM_PROGRAM", "ghostty")).finish(0);
         assert!(out.contains("CLIENT 1"));
-        assert!(!out.contains("selected") && !out.contains("\x1b[?2026h"));
+        assert!(
+            !out.contains("selected") && !out.contains("\x1b[?2026h") && !out.contains("\x1b]0;")
+        );
     }
 }
 
 #[test]
-fn rio_motion_still_works_without_color() {
+fn braille_motion_still_works_without_color() {
     let l = Lab::new();
-    let out = Pty::start(
-        active(&l, &[])
-            .env("TERM", "rio")
-            .env("CODEX_HUD_FONT", "motion"),
-    )
-    .finish(0);
+    let out = Pty::start(active(l.cmd(&[])).env("TERM", "xterm-ghostty")).finish(0);
     let visible = out.split_once("CLIENT 1").unwrap().0;
-    let (_, selected) = visible.split_once("account 1 selected").unwrap();
-    assert!(selected.contains(AWAKE));
-    assert!(
-        selected
-            .chars()
-            .any(|c| ('\u{ea65}'..='\u{ea87}').contains(&c))
-    );
-    assert!(!visible.contains("\x1b[38;") && !visible.contains("\x1b[32m"));
+    let (_, selected) = visible.split_once("Account 1 selected").unwrap();
+    assert!(selected.chars().filter(|c| ('⠁'..='⣿').contains(c)).count() > 100);
+    assert!(!visible.contains("\x1b[38;") && !visible.contains("\x1b[48;"));
+    assert_default_background(visible);
+    assert!(!visible.contains(AWAKE));
 }
 
 #[test]
-fn kitty_skips_the_moon_when_power_is_off_and_does_not_repeat_it_in_the_title() {
+fn a_pinned_account_is_selected_once_without_a_power_label() {
     let l = Lab::new();
-    let out = Pty::start(l.cmd(&["3", "web"]).env("TERM", "xterm-kitty")).finish(0);
+    let out = Pty::start(l.pinned("3", &[]).env("TERM", "xterm-ghostty")).finish(0);
     assert!(!out.contains("no-sleep") && !out.contains('☾'));
-    assert!(out.contains("account 3 selected") && out.contains("codex · 3 · web\x07"));
-    assert!(out.find(CHECK).unwrap() < out.find("account 3 selected").unwrap());
+    assert!(out.contains("Account 3 selected") && out.contains("codex-relay · 3 · website\x07"));
+    assert!(out.find(CHECK).unwrap() < out.find("Account 3 selected").unwrap());
+    assert_eq!(out.matches("Account 3 selected").count(), 1);
 }
 
 #[test]
 fn start_preview_is_offline_and_cancellable_with_no_system_changes() {
     let l = power::setup();
     l.put(SETTINGS, "invalid");
-    let mut p = Pty::start(power::command(&l, &["--demo", "start"]).env("TERM", "xterm-kitty"));
+    let mut p = Pty::start(&mut power::simulated(&l, l.cmd(&["demo", "start"])));
     p.until(CHECK);
-    p.until("account 12 selected");
+    p.until("Account 12 selected");
     p.interrupt();
     let out = p.finish(130);
+    assert_default_background(&out);
     assert_eq!(out.matches(ENTER).count(), 1);
     assert_eq!(out.matches(EXIT).count(), 1);
-    assert!(!out.contains("\x1b]0;") && !out.contains("2026h"));
+    assert_eq!(
+        out.matches("\x1b[22;0t").count(),
+        out.matches("\x1b[23;0t").count()
+    );
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        out.matches("\x1b[?2026l").count()
+    );
     for f in ["probes", "launches", "transitions"] {
         assert!(l.activity(f).is_empty());
     }
 }
 
 #[test]
-fn kitty_can_cancel_during_selection_before_the_client_starts() {
+fn cancel_during_selection_restores_power_before_the_client_starts() {
     let l = power::setup();
-    let mut p = Pty::start(power::command(&l, &[]).env("TERM", "xterm-kitty"));
-    p.until("account 1 selected");
+    let mut p = Pty::start(power::command(&l, &[]).env("TERM_PROGRAM", "ghostty"));
+    p.until("Account 1 selected");
     p.interrupt();
     let out = p.finish(130);
-    assert!(out.contains(EXIT) && !out.contains("2026h"));
+    assert!(out.contains(EXIT));
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        out.matches("\x1b[?2026l").count()
+    );
     assert_eq!(l.count(), 0);
     assert!(l.activity("launches").is_empty());
     assert_eq!(l.activity("transitions"), ["1", "0"]);
@@ -1049,60 +1163,62 @@ fn animated_handoff_uses_the_grace_and_does_not_repaint_the_client() {
     l.shared();
     l.limited(1, SID1);
     let out = Pty::start(
-        active(&l, &["web"])
-            .env("TERM", "xterm-kitty")
+        active(l.cmd(&[]))
+            .env("TERM_PROGRAM", "ghostty")
             .env_remove("NO_COLOR")
-            .env("CODEX_RELAY_GRACE_SEC", "1.2"),
+            .env("CODEX_RELAY_GRACE_SEC", "2"),
     )
     .finish(0);
     let (_, handoff) = out.split_once("CLIENT 1").unwrap();
     let (screen, after) = handoff.split_once("CLIENT 2").unwrap();
-    assert!(screen.contains("\x1b[38;2;") && screen.contains("\x1b[1m2\x1b[0m"));
+    assert!(screen.contains("\x1b[38;2;"));
+    assert_default_background(screen);
     let plain = regex::Regex::new(r"\x1b\[[0-9;]*m")
         .unwrap()
         .replace_all(screen, "");
-    let (check, switching) = plain.split_once("switching  1 ───────→ 2").unwrap();
+    let (check, switching) = plain.split_once("Switching accounts · 1 → 2").unwrap();
     assert!(check.contains(CHECK) && !switching.contains(CHECK));
-    assert!(switching.contains("switching  1 ───────→ 2"));
-    assert_eq!(screen.matches(AWAKE).count(), 1);
-    assert!(!screen.contains("codex · 1 → 2 · web"));
-    assert_eq!(screen.matches("codex · 2 · web").count(), 1);
-    assert!(switching.contains("codex · 2 · web"));
-    assert!(!after.contains("switching") && !after.contains("\x1b[38;2;"));
+    assert!(switching.contains("Switching accounts · 1 → 2"));
+    assert!(!screen.contains(AWAKE));
+    assert!(screen.contains("codex-relay · 1 → 2 · web"));
+    assert!(switching.contains("\x1b[23;0t"));
+    assert!(
+        !after.contains("Switching") && !after.contains("\x1b[38;2;") && !after.contains("\x1b]0;")
+    );
     assert_eq!(out.matches(ENTER).count(), out.matches(EXIT).count());
 }
 
 #[test]
-fn long_kitty_probe_keeps_the_actual_switch_in_place() {
+fn long_probe_keeps_the_actual_switch_in_place() {
     let l = Lab::new();
     l.shared();
     l.limited(1, SID1);
     let mut p = Pty::start(
-        active(&l, &["web"])
-            .env("TERM", "xterm-kitty")
-            .env("PROBE_DELAY", "0.53")
+        active(l.cmd(&[]))
+            .env("TERM", "xterm-ghostty")
+            .env("PROBE_DELAY", "0.93")
             .env("CODEX_RELAY_GRACE_SEC", "0.35"),
     );
     p.until("CLIENT 1");
-    let before = p.until("switching  1 → 2");
+    let before = p.until("Switching accounts · 1 → 2");
     assert!(before.contains(CHECK));
     let result = Instant::now();
     let after = p.until("CLIENT 2");
     assert!(result.elapsed() >= Duration::from_millis(550));
-    assert!(!after.contains(CHECK) && !after.contains("codex · 1 → 2"));
-    assert!(after.contains("codex · 2 · web"));
+    assert!(!after.contains(CHECK) && after.contains("codex-relay · 1 → 2"));
+    assert!(after.contains("\x1b[23;0t"));
     p.finish(0);
 }
 
 #[test]
-fn rejected_destination_is_the_next_source_in_the_title_only() {
+fn rejected_destination_is_the_next_source_for_the_transition() {
     let l = Lab::new();
     l.shared();
     l.limited(1, SID1);
     l.emit(2, SID2, &[meta(SID2, &l.web), denial()]);
-    let out = Pty::start(active(&l, &["web"]).env("TERM", "xterm-kitty")).finish(0);
-    assert!(out.contains("codex · 1 → 2 · web") && out.contains("codex · 2 → 3 · web"));
-    assert!(!out.contains("codex · 1 → 3 · web"));
+    let out = Pty::start(active(l.cmd(&[])).env("CODEX_RELAY_GRACE_SEC", "1.6")).finish(0);
+    assert!(out.contains("codex-relay · 1 → 2 · web") && out.contains("codex-relay · 2 → 3 · web"));
+    assert!(!out.contains("codex-relay · 1 → 3 · web"));
     assert!(l.argv("3").last().unwrap().contains(SID1));
 }
 
@@ -1110,9 +1226,9 @@ fn rejected_destination_is_the_next_source_in_the_title_only() {
 fn interrupting_the_command_wait_releases_the_profile_and_restores_the_terminal() {
     let l = drain::setup();
     l.put("interrupt-1", "");
-    let mut p = Pty::start(&mut active(&l, &["1"]));
+    let mut p = Pty::start(&mut active(l.pinned("1", &[])));
     let frame = p.until("waiting for commands");
-    assert!(frame.contains("\x1b]0;codex · 1 · limit · 5:00 max · waiting for commands"));
+    assert!(frame.contains("\x1b]0;codex-relay · 1 · limit · 5:00 max · waiting for commands"));
     assert!(!frame.contains("private-"));
     assert_eq!(l.count(), 1);
     p.interrupt();
@@ -1125,9 +1241,9 @@ fn interrupting_the_command_wait_releases_the_profile_and_restores_the_terminal(
 #[test]
 fn unconfirmed_scripts_show_the_short_countdown_and_release_on_collection() {
     let l = drain::scripts(false);
-    let mut p = Pty::start(&mut active(&l, &["1"]));
+    let mut p = Pty::start(&mut active(l.pinned("1", &[])));
     let frame = p.until("awaiting confirmation");
-    assert!(frame.contains("\x1b]0;codex · 1 · limit · 0:30 max · awaiting confirmation"));
+    assert!(frame.contains("\x1b]0;codex-relay · 1 · limit · 0:30 max · awaiting confirmation"));
     assert!(!frame.contains("private-"));
     drain::collect_scripts(&l);
     p.finish(0);
@@ -1139,7 +1255,7 @@ fn unconfirmed_scripts_show_the_short_countdown_and_release_on_collection() {
 #[test]
 fn finishing_a_process_updates_the_reason_in_the_title_only() {
     let l = drain::scripts(true);
-    let mut p = Pty::start(&mut active(&l, &["1"]));
+    let mut p = Pty::start(&mut active(l.pinned("1", &[])));
     p.until("waiting for commands");
     drain::append(&l, drain::end("83921", false));
     let changed = p.until("awaiting confirmation");
@@ -1156,14 +1272,14 @@ fn finishing_a_process_updates_the_reason_in_the_title_only() {
 fn changing_turns_or_threads_during_the_wait_keeps_the_live_client() {
     for another_thread in [false, true] {
         let l = drain::setup();
-        let mut p = Pty::start(active(&l, &["1"]).env("HOLD", "yes"));
+        let mut p = Pty::start(active(l.pinned("1", &[])).env("HOLD", "yes"));
         p.until("waiting for commands");
         if another_thread {
             l.log(1, SID2, "Other", &l.web);
         } else {
             drain::append(&l, user("New turn"));
         }
-        p.until("codex · 1 · web");
+        p.until("\x1b[23;0t");
         assert_eq!(l.count(), 1);
         assert!(l.notes().is_empty());
         l.put("release", "");

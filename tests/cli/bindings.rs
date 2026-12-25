@@ -1,7 +1,7 @@
 use super::*;
 
 fn bind(lab: &Lab, dir: &Path) -> Value {
-    serde_json::from_str(&run(lab.cmd(&["acc", "bind"]).current_dir(dir), 0)).unwrap()
+    serde_json::from_str(&run(lab.cmd(&["account", "bind"]).current_dir(dir), 0)).unwrap()
 }
 
 fn bound(lab: &Lab, account: &str, args: &[&str]) -> Command {
@@ -15,6 +15,20 @@ fn exec_meta(id: &str, cwd: &Path) -> Value {
     let mut row = meta(id, cwd);
     row["payload"]["source"] = json!("exec");
     row
+}
+
+#[test]
+fn existing_workspace_clients_can_use_their_original_json_protocol() {
+    let lab = Lab::new();
+    let call = |args: &[&str]| -> Value { serde_json::from_str(&lab.run(args, 0)).unwrap() };
+    let first = call(&["acc", "bind"]);
+    assert_eq!(first["status"], "ready");
+    let id = first["account"].as_str().unwrap();
+    assert_eq!(call(&["account", "bindings"]), call(&["acc", "bindings"]));
+    assert!(run(&mut bound(&lab, id, &["-"]), 0).contains("relay.ready"));
+    assert_eq!(call(&["acc", "unbind"])["status"], "released");
+    assert_eq!(call(&["acc", "bind", "--released", id])["status"], "ready");
+    assert_eq!(call(&["account", "unbind"])["status"], "released");
 }
 
 #[test]
@@ -32,10 +46,10 @@ fn reservation_survives_exit_and_excludes_normal_launches() {
     assert_eq!(lab.activity("launches"), ["1", "3"]);
     let held = lab.lock("1", json!({}));
     assert_eq!(bind(&lab, &lab.web)["status"], "busy");
-    assert!(lab.run(&["acc", "unbind"], 1).contains("running"));
+    assert!(lab.run(&["account", "unbind"], 1).contains("running"));
     fs::remove_file(held).unwrap();
-    lab.run(&["acc", "unbind"], 0);
-    let after: Value = serde_json::from_str(&lab.run(&["acc", "bindings"], 0)).unwrap();
+    lab.run(&["account", "unbind"], 0);
+    let after: Value = serde_json::from_str(&lab.run(&["account", "bindings"], 0)).unwrap();
     assert_eq!(after.as_object().unwrap().len(), 1);
     assert_eq!(after[other.to_str().unwrap()]["account"], "2");
 }
@@ -89,9 +103,9 @@ fn manual_release_without_sharing_only_allows_the_original_account() {
     let lab = Lab::new();
     lab.settings(json!({"share_history":false}));
     assert_eq!(bind(&lab, &lab.web)["account"], "1");
-    lab.run(&["acc", "unbind"], 0);
+    lab.run(&["account", "unbind"], 0);
     let reclaim = || -> Value {
-        serde_json::from_str(&lab.run(&["acc", "bind", "--released", "1"], 0)).unwrap()
+        serde_json::from_str(&lab.run(&["account", "bind", "--released", "1"], 0)).unwrap()
     };
     lab.status(["weekly", "ok", "ok"]);
     assert_eq!(reclaim()["status"], "no_free");
@@ -109,7 +123,7 @@ fn no_duplicate_bindings_when_probes_overlap() {
     lab.status(["ok", "five", "weekly"]);
     let other = lab.home.join("Projects/service");
     let start = |cwd: &Path| {
-        lab.cmd(&["acc", "bind"])
+        lab.cmd(&["account", "bind"])
             .current_dir(cwd)
             .env("PROBE_DELAY", "0.2")
             .spawn()
@@ -129,7 +143,7 @@ fn no_duplicate_bindings_when_probes_overlap() {
         }
     }
     assert_eq!(ready, 1);
-    let entries: Value = serde_json::from_str(&lab.run(&["acc", "bindings"], 0)).unwrap();
+    let entries: Value = serde_json::from_str(&lab.run(&["account", "bindings"], 0)).unwrap();
     assert_eq!(entries.as_object().unwrap().len(), 1);
 }
 
@@ -190,8 +204,9 @@ fn only_current_structured_limit_allows_batch_handoff() {
 fn interrupted_checkpoint_keeps_the_previous_account_receipt() {
     let lab = Lab::new();
     lab.shared();
-    let bind_expected =
-        |old: &str| -> Value { serde_json::from_str(&lab.run(&["acc", "bind", old], 0)).unwrap() };
+    let bind_expected = |old: &str| -> Value {
+        serde_json::from_str(&lab.run(&["account", "bind", old], 0)).unwrap()
+    };
     assert_eq!(bind_expected("1")["status"], "unbound");
     assert_eq!(bind(&lab, &lab.web)["account"], "1");
     lab.status(["weekly", "ok", "ok"]);
@@ -199,7 +214,7 @@ fn interrupted_checkpoint_keeps_the_previous_account_receipt() {
     assert_eq!(next["account"], "2");
     assert_eq!(bind_expected("1"), next);
     assert_eq!(bind_expected("3")["status"], "conflict");
-    lab.run(&["acc", "unbind"], 0);
+    lab.run(&["account", "unbind"], 0);
     assert_eq!(bind_expected("1")["status"], "unbound");
 }
 
@@ -230,7 +245,10 @@ fn reserves_neither_the_excluded_default_nor_a_bound_profile() {
     let other = lab.home.join("Projects/service");
     assert_eq!(bind(&lab, &lab.web)["account"], "2");
     assert_eq!(bind(&lab, &other)["account"], "3");
-    assert!(lab.run(&["acc", "rm", "--force", "2"], 2).contains("busy"));
+    assert!(
+        lab.run(&["account", "archive", "--force", "2"], 2)
+            .contains("busy")
+    );
     assert!(lab.profile(2).is_dir());
     assert!(!lab.activity("probes").iter().any(|n| n == "1"));
 }

@@ -11,7 +11,7 @@ fn snapshot(l: &Lab, inputs: &[Value]) -> PathBuf {
     l.shared();
     let path = l.rollout(2, SID2);
     fs::write(path, records(&[meta(SID2, &l.web)]) + &records(inputs)).unwrap();
-    l.run(&["1", "resume", SID2], 0);
+    l.run_pinned("1", &["resume", SID2], 0);
     l.notes().pop().unwrap()
 }
 
@@ -73,7 +73,7 @@ fn repeated_handoff_keeps_the_new_request_without_the_wrapper() {
     l.shared();
     l.log(1, SID1, "Start", &l.web);
     let extra = "Second request\nwith details";
-    l.run(&["2", "resume", SID1, extra], 0);
+    l.run_pinned("2", &["resume", SID1, extra], 0);
     let instruction = l.argv("2").pop().unwrap();
     assert!(instruction.starts_with(&format!("Продолжи сессию {SID1}")));
     assert!(instruction.contains("полностью") && instruction.contains("файл"));
@@ -87,7 +87,7 @@ fn repeated_handoff_keeps_the_new_request_without_the_wrapper() {
         ]),
     )
     .unwrap();
-    l.run(&["3", "resume", SID2], 0);
+    l.run_pinned("3", &["resume", SID2], 0);
     let new = l
         .notes()
         .into_iter()
@@ -339,8 +339,9 @@ fn attached_continuation_keeps_the_parent_and_a_private_image() {
     let l = Lab::new();
     l.shared();
     l.log(1, SID1, "Start", &l.web);
-    l.run(
-        &["2", "resume", SID1, "-i", "example.png", "--", "Compare it"],
+    l.run_pinned(
+        "2",
+        &["resume", SID1, "-i", "example.png", "--", "Compare it"],
         0,
     );
     // Codex treats every argument after -i as another path until a flag or --.
@@ -353,7 +354,7 @@ fn attached_continuation_keeps_the_parent_and_a_private_image() {
             "type":"input_image","image_url":"data:image/png;base64,dGVzdA=="
         }));
     fs::write(l.rollout(2, SID2), records(&[meta(SID2, &l.web), msg])).unwrap();
-    l.run(&["3", "resume", SID2], 0);
+    l.run_pinned("3", &["resume", SID2], 0);
     let note = l
         .notes()
         .into_iter()
@@ -396,7 +397,7 @@ fn nested_forks_only_import_the_frozen_prefix_of_each_parent() {
         records(&[child, user("Current change")]),
     )
     .unwrap();
-    l.run(&["1", "resume", SID2], 0);
+    l.run_pinned("1", &["resume", SID2], 0);
     let body = read(&l.notes()[0]);
     assert!(
         body.contains("Original task")
@@ -416,7 +417,7 @@ fn invalid_fork_boundaries_cannot_import_the_whole_parent() {
         child["payload"]["forked_from_id"] = json!(SID1);
         child["payload"]["history_base"] = json!({"thread_id":SID1,"end_byte_offset":offset});
         fs::write(l.rollout(2, SID2), records(&[child, user("Current task")])).unwrap();
-        l.run(&["1", "resume", SID2], 2);
+        l.run_pinned("1", &["resume", SID2], 2);
         assert!(l.notes().is_empty() && l.activity("launches").is_empty());
     }
 }
@@ -431,7 +432,7 @@ fn a_saved_parent_counts_towards_the_history_budget_but_tool_payloads_do_not() {
         records(&[meta(SID1, &l.web), user(&"x".repeat(180_000))]),
     )
     .unwrap();
-    l.run(&["2", "resume", SID1], 0);
+    l.run_pinned("2", &["resume", SID1], 0);
     let prompt = l.argv("2").pop().unwrap();
     assert!(prompt.contains("part-0016.md"));
     fs::remove_file(parent).unwrap();
@@ -476,7 +477,7 @@ fn missing_parent_uses_only_a_matching_private_snapshot() {
         let l = Lab::new();
         l.shared();
         let path = l.log(1, SID1, "Start", &l.web);
-        l.run(&["2", "resume", SID1], 0);
+        l.run_pinned("2", &["resume", SID1], 0);
         let mut prompt = l.argv("2").pop().unwrap();
         let prev = l.notes().pop().unwrap();
         let mut old = prev.clone();
@@ -513,7 +514,7 @@ fn missing_parent_uses_only_a_matching_private_snapshot() {
             records(&[meta(SID2, &l.web), user(&prompt), user("New detail")]),
         )
         .unwrap();
-        l.run(&["3", "resume", SID2], 0);
+        l.run_pinned("3", &["resume", SID2], 0);
         let new = l.notes().into_iter().find(|p| *p != prev).unwrap();
         let note = read(new);
         assert!(note.contains("New detail") && !note.contains("Продолжи сессию"));
@@ -573,7 +574,7 @@ fn interrupted_tools_and_bad_records_are_flagged_without_copying_content() {
         records(&rows) + "{\"broken\":\"omit-truncated\"",
     )
     .unwrap();
-    l.run(&["1", "resume", SID2], 0);
+    l.run_pinned("1", &["resume", SID2], 0);
     let note = read(&l.notes()[0]);
     assert!(
         note.contains("записей журнала — 1") && note.contains("без записанного результата — 1")

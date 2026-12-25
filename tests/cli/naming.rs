@@ -3,9 +3,7 @@ use super::*;
 const SID4: &str = "44444444-0000-4444-0000-444444444444";
 
 fn enable(l: &Lab) {
-    l.settings(
-        json!({"projects":{"web":"~/Projects/website"},"share_history":true,"english_titles":true}),
-    );
+    l.settings(json!({"share_history":true,"english_titles":true}));
 }
 
 fn linked(l: &Lab, account: usize, id: &str, parent: &str, name: &str) -> PathBuf {
@@ -28,13 +26,13 @@ fn check_rename(l: &Lab, account: usize, id: &str, title: &str) {
 #[test]
 fn a_new_chat_selects_embedded_mode_only_for_the_title_hint() {
     let l = Lab::new();
-    l.run(&["web", "Собери ролик"], 0);
+    l.run(&["Собери ролик"], 0);
     assert_eq!(&l.argv("1")[1..], ["Собери ролик"]);
     enable(&l);
     for args in [
-        &["web"][..],
-        &["web", "Собери ролик"],
-        &["web", "--", "--no-daemon"],
+        &[][..],
+        &["Собери ролик"],
+        &["--no-alt-screen", "--", "--no-daemon"],
     ] {
         l.run(args, 0);
         let argv = l.argv("1");
@@ -46,7 +44,7 @@ fn a_new_chat_selects_embedded_mode_only_for_the_title_hint() {
                 && argv[2].contains("#1")
         );
         assert_eq!(argv[3], "--no-daemon");
-        assert_eq!(argv[4..], args[1..]);
+        assert_eq!(argv[4..], *args);
     }
     assert!(l.activity("names-1").is_empty());
 }
@@ -103,11 +101,11 @@ fn old_names_current_names_and_numbers_survive_a_native_rename() {
         ("Coffee Noir #1", "1", SID1),
         ("An unrelated summary", "2", SID2),
     ] {
-        l.run(&["web", "resume", name], 0);
+        l.run(&["resume", name], 0);
         assert_eq!(&l.argv(account)[1..], ["resume", id]);
         assert!(l.activity(&format!("names-{account}")).is_empty());
     }
-    l.run(&["2", "web", "resume", "Coffee Noir"], 0);
+    l.run_pinned("2", &["resume", "Coffee Noir"], 0);
     assert_eq!(&l.argv("2")[1..], ["resume", SID2]);
     assert!(read(second).contains(SID1));
     assert!(l.notes().is_empty());
@@ -141,7 +139,7 @@ fn first_message_finds_renamed_continuations_with_an_image_and_a_stale_index() {
 }
 
 #[test]
-fn explicit_name_and_three_switches_assign_native_names_on_the_right_profiles() {
+fn automatic_name_and_three_switches_assign_native_names_on_the_right_profiles() {
     let l = Lab::new();
     enable(&l);
     for (account, id, parent) in [
@@ -161,17 +159,21 @@ fn explicit_name_and_three_switches_assign_native_names_on_the_right_profiles() 
         }
         l.emit(account, id, &rows);
     }
-    l.run(&["web", "--title", "Winter Noir", "Initial"], 0);
+    // The first chat's own title tool normally writes this index entry.
+    l.put(
+        ".codex/session_index.jsonl",
+        records(&[json!({"id":SID1,"thread_name":"Winter Noir #1"})]),
+    );
+    l.run(&["Initial"], 0);
     assert_eq!(l.activity("launches"), ["1", "2", "3", "4"]);
-    assert_eq!(&l.argv("1")[1..], ["Initial"]);
-    for (account, id) in [(1, SID1), (2, SID2), (3, SID3), (4, SID4)] {
+    assert_eq!(l.argv("1").last().unwrap(), "Initial");
+    assert!(l.activity("names-1").is_empty());
+    for (account, id) in [(2, SID2), (3, SID3), (4, SID4)] {
         check_rename(&l, account, id, &format!("Winter Noir #{account}"));
-        if account > 1 {
-            let args = l.argv(&account.to_string());
-            assert!(!args.last().unwrap().contains("Winter Noir"));
-        }
+        let args = l.argv(&account.to_string());
+        assert!(!args.last().unwrap().contains("Winter Noir"));
     }
-    let label = l.base.join(format!(".relay-titles/{SID1}.json"));
+    let label = l.base.join(format!(".relay-titles/{SID2}.json"));
     assert_eq!(
         label.metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -187,7 +189,7 @@ fn explicit_name_and_three_switches_assign_native_names_on_the_right_profiles() 
             & 0o777,
         0o700
     );
-    l.run(&["web", "resume", "Winter Noir"], 0);
+    l.run(&["resume", "Winter Noir"], 0);
     assert_eq!(l.argv("4")[2], SID4);
     check_rename(&l, 4, SID4, "Winter Noir #4");
 }
@@ -203,7 +205,7 @@ fn automatic_name_from_the_root_is_used_after_an_id_resume() {
         SID3,
         &[meta(SID3, &l.web), user(&format!("Продолжи сессию {SID2}"))],
     );
-    l.run(&["3", "resume", SID2, "Retain this."], 0);
+    l.run_pinned("3", &["resume", SID2, "Retain this."], 0);
     check_rename(&l, 3, SID3, "Western Pilot #3");
     assert!(l.argv("3").last().unwrap().ends_with("Retain this."));
     assert!(l.activity("names-1").is_empty() && l.activity("names-2").is_empty());
@@ -214,7 +216,7 @@ fn suggestion_for_an_unknown_english_topic_stays_out_of_later_snapshots() {
     let l = Lab::new();
     enable(&l);
     l.log(1, SID1, "Начни работу", &l.web);
-    l.run(&["2", "resume", SID1, "Уточнение"], 0);
+    l.run_pinned("2", &["resume", SID1, "Уточнение"], 0);
     let prompt = l.argv("2").pop().unwrap();
     assert!(
         prompt.contains("set_thread_title")
@@ -226,7 +228,7 @@ fn suggestion_for_an_unknown_english_topic_stays_out_of_later_snapshots() {
         records(&[meta(SID2, &l.web), user(&prompt)]),
     )
     .unwrap();
-    l.run(&["3", "resume", SID2], 0);
+    l.run_pinned("3", &["resume", SID2], 0);
     assert!(l.argv("3").last().unwrap().contains("#3"));
     assert!(
         l.notes()
@@ -246,39 +248,46 @@ fn no_name_is_applied_to_empty_unrelated_or_resumed_chats() {
             messages.push(user(text));
         }
         l.emit(2, SID2, &messages);
-        l.run(&["2", "resume", SID1], 0);
+        l.run_pinned("2", &["resume", SID1], 0);
         assert!(l.activity("names-2").is_empty());
     }
 }
 
 #[test]
-fn native_rename_failure_does_not_lose_a_manual_name_or_abort_a_chat() {
+fn native_rename_failure_does_not_lose_an_inherited_name_or_abort_a_chat() {
     let l = Lab::new();
+    enable(&l);
     l.put("reject-name", "");
-    l.emit(1, SID1, &[meta(SID1, &l.web), user("Question")]);
+    l.log(1, SID1, "Automatic Name #1", &l.web);
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            user(&format!("Continue session {SID1}")),
+        ],
+    );
     assert!(
-        l.run(&["--title=Manual Name", "Question"], 0)
+        l.run_pinned("2", &["resume", SID1], 0)
             .contains("native name")
     );
-    l.run(&["resume", "Manual Name #1"], 0);
-    assert_eq!(l.argv("1")[2], SID1);
+    l.run(&["resume", "Automatic Name #2"], 0);
+    assert_eq!(l.argv("2")[2], SID2);
 }
 
 #[test]
-fn invalid_titles_do_not_launch_anything() {
+fn relay_never_consumes_a_title_flag_or_creates_a_manual_label() {
     let l = Lab::new();
     for args in [
-        &["--title"][..],
-        &["--title", "  "],
-        &["--title", "unsafe\x1b"],
-        &["--title", "one", "--title", "two"],
-        &["resume", "--title", "bad"],
-        &["--title", "bad", "exec"],
-        &["--title", "bad", "--remote", "unix://"],
+        &["--title", "Manual Name"][..],
+        &["--title=Test"],
+        &["--no-alt-screen", "--", "--title"],
     ] {
-        l.run(args, 2);
+        l.run(args, 0);
+        assert_eq!(&l.argv("1")[1..], args);
     }
-    assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
+    assert!(l.activity("names-1").is_empty());
+    assert!(!l.base.join(".relay-titles").exists());
 }
 
 #[test]
@@ -344,7 +353,7 @@ fn archiving_a_middle_profile_preserves_the_numbers_and_original_name() {
         SID3,
         &[meta(SID3, &l.web), user(&format!("Продолжи сессию {SID2}"))],
     );
-    l.run(&["3", "resume", SID2], 0);
+    l.run_pinned("3", &["resume", SID2], 0);
     check_rename(&l, 3, SID3, "Night Pilot #3");
     fs::rename(l.profile(2), l.base.join(".archived")).unwrap();
     l.run(&["resume", "Night Pilot #3"], 0);

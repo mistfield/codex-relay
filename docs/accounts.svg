@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="938" height="360" viewBox="0 0 938 360" role="img" aria-labelledby="title desc">
-  <title id="title">codex acc ls</title>
+  <title id="title">codex-relay account list</title>
   <desc id="desc">A synthetic four-profile example. Account 1 is busy on web, 2 has a five-hour limit, 3 and 4 are ready. Account 3 is selected.</desc>
   <style>
     text { font: 21px ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; fill: #c0caf5; white-space: pre }

@@ -141,7 +141,7 @@ fn rpc(
     let mut cmd = Command::new(binary);
     profile.configure(&mut cmd);
     let timeout = Duration::from_secs(if quick { 5 } else { 12 });
-    let mut server = AppServer::connect(&mut cmd, "codex-acc-ls", timeout, Some(cancel))?;
+    let mut server = AppServer::connect(&mut cmd, "codex-relay", timeout, Some(cancel))?;
     server.send(json!({
         "jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}
     }))?;

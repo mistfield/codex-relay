@@ -90,7 +90,7 @@ fn waiting(l: &Lab) -> std::process::Child {
     l.put("interrupt-1", "");
     let notice = l.home.join("drain-notice");
     let mut child = l
-        .cmd(&["1"])
+        .cmd(&[])
         .env("CODEX_RELAY_DRAIN_SEC", "0.1")
         .env("CODEX_RELAY_MAX_DRAIN_SEC", "5")
         .env("CODEX_RELAY_CONFIRM_SEC", "0.75")
@@ -164,7 +164,7 @@ fn scripts_alone_have_a_shorter_timeout_and_keep_the_warning() {
     let l = scripts(false);
     let begin = Instant::now();
     let message = run(
-        l.cmd(&["1"])
+        l.cmd(&[])
             .env("CODEX_RELAY_MAX_DRAIN_SEC", "5")
             .env("CODEX_RELAY_CONFIRM_SEC", "0.8"),
         0,
@@ -211,7 +211,7 @@ fn a_yielded_process_outlives_the_idle_grace_and_only_its_own_end_releases_it() 
 #[test]
 fn a_still_running_command_is_flagged_even_when_the_client_exits_first() {
     let l = setup();
-    l.run(&["1"], 0);
+    l.run(&[], 0);
     let note = read(&l.notes()[0]);
     assert!(
         note.contains("без подтверждённого завершения — 1"),
@@ -230,7 +230,7 @@ fn missing_command_end_has_a_deadline_and_a_warning() {
     l.put("interrupt-1", "");
     let start = Instant::now();
     let output = run(
-        l.cmd(&["1"])
+        l.cmd(&[])
             .env("CODEX_RELAY_DRAIN_SEC", "0.05")
             .env("CODEX_RELAY_MAX_DRAIN_SEC", "0.9"),
         0,
@@ -251,7 +251,7 @@ fn a_failed_command_after_the_limit_is_visible_without_replaying_it() {
     let mut data = read(l.home.join("records-1"));
     data.push_str(&records(&[end("83921", false)]));
     l.put("records-1", data);
-    l.run(&["1"], 0);
+    l.run(&[], 0);
     let note = read(&l.notes()[0]);
     assert!(
         note.contains("с ошибкой — 1") && !note.contains("private-"),
@@ -291,7 +291,7 @@ fn a_new_turn_in_the_same_batch_supersedes_the_limit() {
         user("New turn"),
     ]);
     l.put("records-1", rows);
-    l.run(&["1"], 0);
+    l.run(&[], 0);
     assert_eq!(l.activity("launches"), ["1"]);
     assert!(l.notes().is_empty());
     assert_eq!(l.count(), 0);
@@ -301,7 +301,7 @@ fn a_new_turn_in_the_same_batch_supersedes_the_limit() {
 fn later_handoffs_only_learn_results_of_previously_running_commands() {
     for case in ["success", "failed", "different turn"] {
         let l = setup();
-        l.run(&["1"], 0);
+        l.run(&[], 0);
         let prompt = l.argv("2").pop().unwrap();
         assert!(prompt.contains("перед повторным запуском"));
         fs::write(
@@ -319,7 +319,7 @@ fn later_handoffs_only_learn_results_of_previously_running_commands() {
         }
         append(&l, end("83921", case != "failed"));
         append(&l, user("Another request"));
-        l.run(&["3", "resume", SID2], 0);
+        l.run_pinned("3", &["resume", SID2], 0);
         let note = l
             .notes()
             .into_iter()

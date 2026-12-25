@@ -1,4 +1,4 @@
-//! Run the real launcher, shell integration and PTY screens in a fresh home.
+//! Run the standalone launcher, installer and PTY screens in a fresh home.
 //! The only client reachable in a test is the local fixture.
 use serde_json::{Value, json};
 use std::{
@@ -125,14 +125,14 @@ exit "${OPEN_EXIT:-0}"
             web,
             bin,
         };
-        lab.settings(json!({"projects":{"web":"~/Projects/website","api":"~/Projects/service"}}));
+        lab.settings(json!({}));
         lab
     }
     fn settings(&self, settings: Value) {
         self.put(SETTINGS, settings.to_string());
     }
     fn shared(&self) {
-        self.settings(json!({"projects":{"web":"~/Projects/website","api":"~/Projects/service"},"share_history":true}));
+        self.settings(json!({"share_history":true}));
     }
     fn put(&self, path: &str, value: impl AsRef<[u8]>) {
         fs::write(self.home.join(path), value).unwrap();
@@ -159,10 +159,19 @@ exit "${OPEN_EXIT:-0}"
             .stderr(Stdio::piped());
         cmd
     }
+    // Invoke the standalone program exactly as it appears in the shell.
     fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = self.command(RELAY);
-        cmd.arg("--").args(args);
+        cmd.args(args);
         cmd
+    }
+    fn pinned(&self, account: &str, args: &[&str]) -> Command {
+        let mut cmd = self.cmd(&["--account", account, "--"]);
+        cmd.args(args);
+        cmd
+    }
+    fn run_pinned(&self, account: &str, args: &[&str], code: i32) -> String {
+        run(&mut self.pinned(account, args), code)
     }
     fn run(&self, args: &[&str], code: i32) -> String {
         run(&mut self.cmd(args), code)

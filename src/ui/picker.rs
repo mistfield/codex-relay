@@ -5,28 +5,51 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 use std::{
     collections::HashSet,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
-struct Picker {
+struct Picker<'a> {
     project: String,
-    all: bool,
+    scope: Option<&'a Path>,
     index: usize,
     query: String,
     search: bool,
-    naming: Option<String>,
     note: String,
     open: HashSet<String>,
+    missing: HashSet<PathBuf>,
 }
+
+// Check each unique directory once when opening or refreshing the picker.
+// Enter always checks the selected folder again before leaving the menu.
+fn missing_folders(items: &[Conversation]) -> HashSet<PathBuf> {
+    items
+        .iter()
+        .map(|row| row.cwd.as_path())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|dir| !dir.is_dir())
+        .map(Path::to_owned)
+        .collect()
+}
+
 fn clock(row: &Conversation) -> DateTime<Local> {
     DateTime::from_timestamp(row.modified as i64, 0)
         .unwrap_or_default()
         .with_timezone(&Local)
 }
-impl Picker {
+impl Picker<'_> {
+    // When browsing a parent folder, show the project even for a chat
+    // started several directories below it. Keep same-folder rows compact.
+    fn folder<'a>(&self, cwd: &'a Path) -> Option<&'a Path> {
+        match self.scope {
+            Some(base) => cwd.strip_prefix(base).ok()?.iter().next().map(Path::new),
+            None => Some(cwd),
+        }
+    }
+
     fn filter<'a>(&mut self, items: &'a [Conversation]) -> Vec<&'a Conversation> {
         let q = self.query.trim().to_lowercase();
         // Older generated titles often include the previous chat's ID.
@@ -58,6 +81,10 @@ impl Picker {
                         .any(|s| s.to_lowercase().contains(&q))
                     || r.id.contains(&q)
                     || r.account.to_lowercase().contains(&q)
+                    || self
+                        .folder(&r.cwd)
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&q))
             })
             .collect();
         self.index = self.index.min(rows.len().saturating_sub(1));
@@ -96,30 +123,12 @@ impl Picker {
                 if self.search { "_" } else { "" }
             )));
         }
-        let help = if let Some(name) = &self.naming {
-            let prefix = if width >= 50 {
-                "Name entire chain  "
-            } else {
-                "Name  "
-            };
-            // Keep the cursor and end of the input visible in narrow panes.
-            let mut visible = name.as_str();
-            let room = width.saturating_sub(prefix.width() + 1);
-            while visible.width() > room && !visible.is_empty() {
-                visible = &visible[visible.chars().next().unwrap().len_utf8()..];
-            }
-            out.push(fit(&format!("{prefix}{visible}_")));
-            if name.trim().is_empty() && selected.is_some_and(|r| r.chain.custom) {
-                "Enter restore original  Esc cancel"
-            } else {
-                "Enter save  Esc cancel"
-            }
-        } else if self.search {
+        let help = if self.search {
             "Enter apply  Esc clear"
-        } else if width >= 63 {
-            "↑↓ choose  Enter resume  / search  n rename  r refresh  q quit"
+        } else if width >= 53 {
+            "↑↓ choose  Enter resume  / search  r refresh  q quit"
         } else {
-            "↑↓  Enter  / search  n name  r  q"
+            "↑↓  Enter  / search  r  q"
         };
         let wide = width >= 58;
         let mut detail = vec![];
@@ -129,7 +138,7 @@ impl Picker {
             let day = clock(row).format("%Y-%m-%d %H:%M").to_string();
             let mut meta = format!("Acc {}  ·  {day}  ·  {}", row.account, &row.id[..13]);
             meta += &format!("  ·  Chat {} of {}", row.chain.part, row.chain.last);
-            if self.all {
+            if self.folder(&row.cwd).is_some() {
                 meta += &format!("  ·  {}", clean(&row.cwd.to_string_lossy()));
             }
             if self.open.contains(&row.id) {
@@ -192,9 +201,15 @@ impl Picker {
             }
             if self.open.contains(&row.id) {
                 line += "OPEN  ";
+            } else if self.missing.contains(&row.cwd) {
+                line += "MISSING  ";
             }
-            if self.all {
-                line += &format!("{}  ·  ", clean(&app.config.label(&row.cwd)));
+            let budget = width.saturating_sub(line.width() + 10) / 2;
+            if budget >= 4
+                && let Some(folder) = self.folder(&row.cwd)
+            {
+                let label = clean(&app.config.label(folder));
+                line += &format!("{}  ·  ", clip(&label, budget));
             }
             if row.parent.is_some() {
                 line += "↳ ";
@@ -263,8 +278,9 @@ pub fn pick(
     let opened = || activity::open(&activity::entries(&app.locks, false));
     let mut picker = Picker {
         project,
-        all: scope.is_none(),
+        scope,
         open: opened(),
+        missing: missing_folders(&items),
         ..Default::default()
     };
     let mut last = Instant::now();
@@ -285,38 +301,6 @@ pub fn pick(
         if key == Key::Cancel {
             return Ok(None);
         }
-        if let Some(name) = &mut picker.naming {
-            match key {
-                Key::Esc => picker.naming = None,
-                Key::Back => {
-                    name.pop();
-                }
-                Key::Char(c) if name.chars().count() < 100 => name.push_str(&clean(&c.to_string())),
-                Key::Enter => {
-                    let row = rows[picker.index];
-                    if name.trim().is_empty() && !row.chain.custom {
-                        picker.naming = None;
-                        continue;
-                    }
-                    if let Err(error) = row.chain.rename(&app.base, name) {
-                        picker.note = clean(&format!("Could not save name. {error}"));
-                        continue;
-                    }
-                    let id = row.id.clone();
-                    picker.naming = None;
-                    items = load()?;
-                    if let Some(next) = picker.filter(&items).iter().position(|r| r.id == id) {
-                        picker.index = next;
-                    } else {
-                        picker.query.clear();
-                        picker.index = items.iter().position(|r| r.id == id).unwrap_or(0);
-                    }
-                    picker.note = "Chain name updated in Relay.".into();
-                }
-                _ => {}
-            }
-            continue;
-        }
         if picker.search {
             picker.type_key(key);
             continue;
@@ -333,6 +317,7 @@ pub fn pick(
             Key::Char('r') => {
                 let old = rows.get(picker.index).map(|r| r.id.clone());
                 items = load()?;
+                picker.missing = missing_folders(&items);
                 picker.open = opened();
                 picker.index = picker
                     .filter(&items)
@@ -341,7 +326,6 @@ pub fn pick(
                     .unwrap_or(0);
             }
             _ if rows.is_empty() => {}
-            Key::Char('n') => picker.naming = Some(String::new()),
             Key::Down | Key::Char('j') => picker.index = (picker.index + 1) % n,
             Key::Up | Key::Char('k') => picker.index = (picker.index + n - 1) % n,
             Key::PageUp => picker.index = picker.index.saturating_sub(step),
@@ -352,6 +336,10 @@ pub fn pick(
                 let row = rows[picker.index];
                 if opened().contains(&row.id) {
                     picker.note = "Already open. Return to that window.".into();
+                } else if !row.cwd.is_dir() {
+                    picker.missing.insert(row.cwd.clone());
+                    picker.note =
+                        format!("Folder unavailable: {}", clean(&row.cwd.to_string_lossy()));
                 } else {
                     return Ok(Some(row.clone()));
                 }
